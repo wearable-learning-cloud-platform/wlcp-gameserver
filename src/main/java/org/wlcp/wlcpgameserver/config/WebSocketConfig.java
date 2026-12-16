@@ -69,12 +69,9 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 		for(GameInstanceService gameInstanceService : gameInstanceController.gameInstances) {
 			Player player = gameInstanceService.searchPlayers(event.getSessionId());
 			if(player != null) {
-				for(GameInstancePlayer p : gameInstanceService.getGameInstance().getPlayers()) {
-					if(p.getUsernameId().equals(player.usernameClientData.username.usernameId)) {
+				// Goes through the game instance's lock, so it cannot race a join, a leave or the end of the game.
+				if(gameInstanceService.setPlayerWebSocketStatus(player.usernameClientData.username.usernameId, ConnectionStatus.DISCONNECTED)) {
 						playerFound = true;
-						p.setWebSocketConnectionStatus(ConnectionStatus.DISCONNECTED);
-						gameInstanceRepository.save(gameInstanceService.getGameInstance());
-					}
 				}
 			}
 		}

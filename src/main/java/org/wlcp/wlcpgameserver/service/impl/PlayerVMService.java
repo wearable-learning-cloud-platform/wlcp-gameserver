@@ -108,13 +108,9 @@ public class PlayerVMService extends Thread {
 	}
 	
 	private void endOfGame() {
-		for(GameInstancePlayer player : gameInstanceService.getGameInstance().getPlayers()) {
-			if(player.getUsernameId().equals(this.player.usernameClientData.username.usernameId)) {
-				player.setGameStatus(GameStatus.GAME_ENDED);
-				gameInstanceRepository.save(gameInstanceService.getGameInstance());
+		// Saves through the game instance's lock; a game that has already ended saves nothing instead of throwing.
+		if(gameInstanceService.setPlayerGameStatus(this.player.usernameClientData.username.usernameId, GameStatus.GAME_ENDED)) {
 				messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/gameEnded/" + this.player.usernameClientData.username.usernameId + "/" + this.player.teamPlayer.team + "/" + this.player.teamPlayer.player,  "{}");
-				break;
-			}
 		}
 	}
 	
