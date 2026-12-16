@@ -27,6 +27,7 @@ import org.wlcp.wlcpgameserver.dto.StartGameInstanceDto;
 import org.wlcp.wlcpgameserver.dto.StopGameInstanceDto;
 import org.wlcp.wlcpgameserver.dto.UsernameDto;
 import org.wlcp.wlcpgameserver.dto.messages.ConnectRequestMessage;
+import org.wlcp.wlcpgameserver.dto.messages.ConnectResponseMessage;
 import org.wlcp.wlcpgameserver.dto.messages.DisconnectResponseMessage;
 import org.wlcp.wlcpgameserver.dto.messages.IMessage;
 import org.wlcp.wlcpgameserver.dto.messages.PlayerAvaliableMessage;
@@ -203,8 +204,13 @@ public class GameInstanceController {
 				msg.team = team;
 				msg.player = player;
 				messageTemplate.convertAndSend("/subscription/connectionResult/" + gameInstanceId + "/" + usernameId + "/" + team + "/" + player, instance.userConnect(msg));
+				return null;
 			}
 		}
+		// The game has ended (or never existed): answer, so the player page does not wait forever.
+		ConnectResponseMessage ended = new ConnectResponseMessage();
+		ended.code = ConnectResponseMessage.Code.ENDED;
+		messageTemplate.convertAndSend("/subscription/connectionResult/" + gameInstanceId + "/" + usernameId + "/" + team + "/" + player, ended);
 		return null;
 	}
 	

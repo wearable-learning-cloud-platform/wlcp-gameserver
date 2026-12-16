@@ -102,6 +102,12 @@ public class GameInstanceService extends Thread {
 	private long shutdownDelay = 300000; //5 minutes * 60 seconds * 1000 miliseconds
 	private TimerTask shutdownTimerTask = null;
 	
+	// The GAME_INSTANCE row is changed from several threads (joins and leaves on the WebSocket threads,
+	// each player's VM thread at the end of the game, the shutdown timer). Every change and save happens
+	// under this lock, and nothing is saved once the game has ended and its row is deleted.
+	private final Object gameInstanceLock = new Object();
+	private volatile boolean ended = false;
+	
 	public void setupVariables(GameDto game, UsernameDto username, boolean debugInstance, boolean archivedGame) {
 		this.game = game;
 		this.username = username;
@@ -171,6 +177,14 @@ public class GameInstanceService extends Thread {
 			usernameDto.tempPlayer = true;
 		}
 		
+		synchronized(gameInstanceLock) {
+
+		if(ended) {
+			ConnectResponseMessage msg = new ConnectResponseMessage();
+			msg.code = Code.ENDED;
+			return msg;
+		}
+
 		//Check to make sure the player doesnt already exist in the game (for reconnect)
 		if(!debugInstance) {
 			for(Player player : players) {
@@ -180,7 +194,7 @@ public class GameInstanceService extends Thread {
 							gameInstancePlayer.setSessionId(SimpAttributesContextHolder.currentAttributes().getSessionId());
 							gameInstancePlayer.setWebSocketConnectionStatus(ConnectionStatus.CONNECTED);
 							gameInstancePlayer.setGameInstanceConnectionStatus(ConnectionStatus.CONNECTED);
-							gameInstanceRepository.save(gameInstance);
+							saveGameInstance();
 							player.usernameClientData.sessionId = gameInstancePlayer.getSessionId();
 							logger.info("WebSocket Reconnection Made Session Id: " + gameInstancePlayer.getSessionId());
 							break;
@@ -226,7 +240,7 @@ public class GameInstanceService extends Thread {
 		metricsService.logServerMessage(startLoggingGameInstanceDto.id, LogEventGamePlayerServerType.CONNECT, "user " + player.usernameClientData.username.usernameId + " joined" + " playing the game" + "\"" + game.gameId + "\"" + " with SessionID: " + "\"" + usernameClientData.sessionId + "\"");
 		
 		gameInstance.getPlayers().add(new GameInstancePlayer(usernameDto.tempPlayer, usernameDto.usernameId, usernameClientData.sessionId, ConnectionStatus.CONNECTED, ConnectionStatus.CONNECTED, GameStatus.GAME_RUNNING));
-		gameInstance = gameInstanceRepository.save(gameInstance);
+		saveGameInstance();
 		
 		ConnectResponseMessage msg = new ConnectResponseMessage();
 		msg.team = teamPlayer.team;
@@ -234,16 +248,62 @@ public class GameInstanceService extends Thread {
 		msg.code = Code.SUCCESS;
 		return msg;
 	}
+	}
+
+	/** Saves the GAME_INSTANCE row. Does nothing once the game has ended, and logs a failed save instead of throwing. */
+	private void saveGameInstance() {
+		synchronized(gameInstanceLock) {
+			if(ended) { return; }
+			try {
+				gameInstance = gameInstanceRepository.save(gameInstance);
+			} catch(RuntimeException e) {
+				logger.error("Could not save game instance " + gameInstance.getGameInstanceId() + ": " + e.getMessage());
+			}
+		}
+	}
+
+	/** Marks a player's WebSocket as connected or not. Returns false when the user is not in this game. */
+	public boolean setPlayerWebSocketStatus(String usernameId, ConnectionStatus status) {
+		synchronized(gameInstanceLock) {
+			for(GameInstancePlayer gameInstancePlayer : gameInstance.getPlayers()) {
+				if(gameInstancePlayer.getUsernameId().equals(usernameId)) {
+					gameInstancePlayer.setWebSocketConnectionStatus(status);
+					saveGameInstance();
+					return true;
+				}
+			}
+			return false;
+		}
+	}
+
+	/** Sets a player's game status. Returns false when the user is not in this game. */
+	public boolean setPlayerGameStatus(String usernameId, GameStatus status) {
+		synchronized(gameInstanceLock) {
+			for(GameInstancePlayer gameInstancePlayer : gameInstance.getPlayers()) {
+				if(gameInstancePlayer.getUsernameId().equals(usernameId)) {
+					gameInstancePlayer.setGameStatus(status);
+					saveGameInstance();
+					return true;
+				}
+			}
+			return false;
+		}
+	}
+
+	public boolean isEnded() {
+		return ended;
+	}
 	
 	public void userDisconnect(int team, int playerNum) {
 		
+		synchronized(gameInstanceLock) {
 		for(Player player : players) {
 			if(player.teamPlayer.team == team && player.teamPlayer.player == playerNum) {
 				for(GameInstancePlayer gameInstancePlayer : gameInstance.getPlayers()) {
 					if(gameInstancePlayer.getUsernameId().equals(player.usernameClientData.username.usernameId)) {
 						gameInstancePlayer.setWebSocketConnectionStatus(ConnectionStatus.DISCONNECTED);
 						gameInstancePlayer.setGameInstanceConnectionStatus(ConnectionStatus.DISCONNECTED);
-						gameInstanceRepository.save(gameInstance);
+						saveGameInstance();
 					}
 					
 				}
@@ -261,6 +321,7 @@ public class GameInstanceService extends Thread {
 				break;
 			}
 		}
+	}
 	}
 	
 	private PlayerVMService StartMasterVM() {
@@ -320,6 +381,14 @@ public class GameInstanceService extends Thread {
 	}
 	
 	public void shutdown() {
+		// Runs once. Marking the game ended under the lock stops any later save of the deleted row, and
+		// removing it from the controller's list stops its PIN from taking joins it can no longer serve.
+		synchronized(gameInstanceLock) {
+			if(ended) { return; }
+			ended = true;
+		}
+		if(shutdownTimer != null) { shutdownTimer.cancel(); }
+		gameInstanceController.gameInstances.remove(this);
 		for(Player player : players) {
 			player.playerVM.shutdown();
 		}
@@ -327,7 +396,11 @@ public class GameInstanceService extends Thread {
 		gameInstance.setEndTime(Timestamp.from(Instant.now()));
 		gameInstance.setDuration(gameInstance.getEndTime().getTime() - gameInstance.getStartTime().getTime());
 		gameInstance.setGameEnded(true);
+		try {
 		gameInstanceRepository.delete(gameInstance);	
+		} catch(RuntimeException e) {
+			logger.error("Could not delete game instance " + gameInstance.getGameInstanceId() + ": " + e.getMessage());
+		}
 		logger.info("Game Instance: " + gameInstance.getGameInstanceId() + " stopped! No longer playing the game: " + game.gameId);
 		metricsService.logServerMessage(startLoggingGameInstanceDto.id, LogEventGamePlayerServerType.GAME_INSTANCE_STOPPED, "Game Instance: " + gameInstance.getGameInstanceId() + " stopped! No longer playing the game: " + game.gameId);
 		metricsService.stopLoggingGameInstance(startLoggingGameInstanceDto.id);
