@@ -22,6 +22,7 @@ import org.wlcp.wlcpgameserver.dto.AutoReconnectDto;
 import org.wlcp.wlcpgameserver.dto.EditorGameDto;
 import org.wlcp.wlcpgameserver.dto.StartDebugGameInstanceDto;
 import org.wlcp.wlcpgameserver.dto.StartGameInstanceDto;
+import org.wlcp.wlcpgameserver.dto.StopGameInstanceDto;
 import org.wlcp.wlcpgameserver.dto.UsernameDto;
 import org.wlcp.wlcpgameserver.feignclient.EditorGameFeignClient;
 import org.wlcp.wlcpgameserver.feignclient.TranspilerFeignClient;
@@ -187,6 +188,25 @@ public class GameInstanceControllerV2 {
         }
 
         return ResponseEntity.ok(startInstance(editorGameDto, transpiledGame, usernameDto, true).getGameInstanceId());
+    }
+
+    /** Stops a running instance, debug or not, of a game from the new editor. */
+    @PostMapping("/stopGameInstance")
+    public ResponseEntity<GameInstance> stopGameInstance(@RequestBody StopGameInstanceDto stopGameInstanceDto) {
+        for(GameInstanceService instance : gameInstanceController.gameInstances) {
+            if(instance.isEditorGame() && instance.done.getCount() == 0
+                && instance.getGameInstance().getGameInstanceId().equals(stopGameInstanceDto.gameInstanceId)) {
+                // An instance that its shutdown timer stopped is still in the list, but not in the database
+                boolean running = gameInstanceRepository.existsById(stopGameInstanceDto.gameInstanceId);
+                // Only the request that removes the instance shuts it down
+                if(gameInstanceController.gameInstances.remove(instance) && running) {
+                    instance.shutdown();
+                    return ResponseEntity.ok(instance.getGameInstance());
+                }
+                break;
+            }
+        }
+        return ResponseEntity.notFound().build();
     }
 
     private GameInstance startInstance(EditorGameDto editorGameDto, String transpiledGame, UsernameDto usernameDto, boolean debugInstance) throws InterruptedException {
