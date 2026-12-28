@@ -28,6 +28,7 @@ import org.wlcp.wlcpgameserver.datamodel.enums.ConnectionStatus;
 import org.wlcp.wlcpgameserver.datamodel.enums.GameStatus;
 import org.wlcp.wlcpgameserver.datamodel.master.GameInstance;
 import org.wlcp.wlcpgameserver.datamodel.master.GameInstancePlayer;
+import org.wlcp.wlcpgameserver.dto.EditorGameDto;
 import org.wlcp.wlcpgameserver.dto.GameDto;
 import org.wlcp.wlcpgameserver.dto.UsernameDto;
 import org.wlcp.wlcpgameserver.dto.messages.ConnectRequestMessage;
@@ -85,6 +86,7 @@ public class GameInstanceService extends Thread {
 	private GameInstance gameInstance;
 	private boolean debugInstance;
 	private boolean archivedGame;
+	private boolean editorGame;
 	private StartLoggingGameInstanceDto startLoggingGameInstanceDto;
 	
 	private String transpiledGame;
@@ -107,6 +109,22 @@ public class GameInstanceService extends Thread {
 		this.username = username;
 		this.debugInstance = debugInstance;
 		this.archivedGame = archivedGame;
+	}
+	
+	/** For a game from the new editor, which the caller has already transpiled. */
+	public void setupVariables(EditorGameDto editorGame, String transpiledGame, UsernameDto username, boolean debugInstance) {
+		GameDto game = new GameDto();
+		game.gameId = editorGame.id;
+		game.teamCount = editorGame.teamCount;
+		game.playersPerTeam = editorGame.playerCount;
+		setupVariables(game, username, debugInstance, false);
+		this.transpiledGame = transpiledGame;
+		this.editorGame = true;
+	}
+	
+	/** Whether the game is from the new editor. */
+	public boolean isEditorGame() {
+		return editorGame;
 	}
 	
 	@Override
@@ -134,7 +152,7 @@ public class GameInstanceService extends Thread {
 		if(!debugInstance) { logger.info("Game Instance: " + gameInstance.getGameInstanceId() + " started! Playing the game: " + game.gameId); }
 		if(debugInstance) { logger.info("Debug Game Instance: " + gameInstance.getGameInstanceId() + " started! Playing the game: " + game.gameId); }
 		this.setName("WLCP-" + game.gameId + "-" + gameInstance.getGameInstanceId());
-		transpiledGame = transpilerFeignClient.transpileGame(game.gameId, archivedGame);
+		if(transpiledGame == null) { transpiledGame = transpilerFeignClient.transpileGame(game.gameId, archivedGame); }
 		startLoggingGameInstanceDto = metricsService.startLoggingGameInstance(gameInstance.getGameId(), username.usernameId, debugInstance);
 		metricsService.logServerMessage(startLoggingGameInstanceDto.id, LogEventGamePlayerServerType.GAME_INSTANCE_STARTED, "Game Instance: " + gameInstance.getGameInstanceId() + " started! Playing the game: " + game.gameId);
 		masterPlayerVMService = this.StartMasterVM();
