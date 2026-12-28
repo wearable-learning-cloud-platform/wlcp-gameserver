@@ -338,6 +338,14 @@ public class PlayerVMService extends Thread {
 	}
 	
 	public int RandomTransition(int[] randomStates) {
+		return RandomTransition(randomStates, null);
+	}
+
+	/**
+	 * Picks one of randomStates using the given probabilities (same order).
+	 * Falls back to a uniform pick when probabilities is missing or invalid.
+	 */
+	public int RandomTransition(int[] randomStates, double[] probabilities) {
 		while(true) {
 			block = true;
 			EmptyMessage msg = new EmptyMessage();
@@ -353,8 +361,31 @@ public class PlayerVMService extends Thread {
 			while((state = block()) == -2) {}
 			if(state != -2 && state != -1) { return state; }
 			msg = (EmptyMessage) blockMessage;
-			return randomStates[random.nextInt(randomStates.length)];
+			return randomStates[pickWeightedIndex(randomStates.length, probabilities)];
 		}
+	}
+
+	private int pickWeightedIndex(int count, double[] probabilities) {
+		if(probabilities == null || probabilities.length != count) {
+			return random.nextInt(count);
+		}
+		double sum = 0;
+		for(double p : probabilities) {
+			if(Double.isNaN(p) || p < 0) { return random.nextInt(count); }
+			sum += p;
+		}
+		if(sum <= 0) { return random.nextInt(count); }
+		double r = random.nextDouble() * sum;
+		double cumulative = 0;
+		for(int i = 0; i < count; i++) {
+			cumulative += probabilities[i];
+			if(r < cumulative) { return i; }
+		}
+		//Floating point edge case: return the last transition with a non-zero probability
+		for(int i = count - 1; i >= 0; i--) {
+			if(probabilities[i] > 0) { return i; }
+		}
+		return random.nextInt(count);
 	}
 	
 	public void Delay(int delay) throws InterruptedException {
