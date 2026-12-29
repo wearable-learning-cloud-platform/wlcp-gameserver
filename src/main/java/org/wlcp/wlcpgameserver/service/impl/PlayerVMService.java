@@ -1,5 +1,6 @@
 package org.wlcp.wlcpgameserver.service.impl;
 
+import java.util.Map;
 import java.util.Random;
 import java.util.Timer;
 import java.util.TimerTask;
@@ -24,6 +25,7 @@ import org.wlcp.wlcpgameserver.dto.messages.EmptyMessage;
 import org.wlcp.wlcpgameserver.dto.messages.IMessage;
 import org.wlcp.wlcpgameserver.dto.messages.KeyboardInputMessage;
 import org.wlcp.wlcpgameserver.dto.messages.NoStateMessage;
+import org.wlcp.wlcpgameserver.dto.messages.PhotoCheckMessage;
 import org.wlcp.wlcpgameserver.dto.messages.NoTransitionMessage;
 import org.wlcp.wlcpgameserver.dto.messages.PlaySoundMessage;
 import org.wlcp.wlcpgameserver.dto.messages.PlayVideoMessage;
@@ -43,7 +45,7 @@ import org.wlcp.wlcpgameserver.model.Player;
 import org.wlcp.wlcpgameserver.repository.GameInstanceRepository;
 import org.wlcp.wlcpgameserver.service.MetricsService;
 
-import netscape.javascript.JSObject;;
+import org.openjdk.nashorn.api.scripting.JSObject;
 
 @Controller
 @Scope("prototype")
@@ -337,6 +339,62 @@ public class PlayerVMService extends Thread {
 		}
 	}
 	
+	/**
+	 * Photo check transition. Asks the phone to take a photo and score it with the Teachable Machine
+	 * model at modelUrl, then picks the next state from the scores. Mirrors KeyboardInput: send the
+	 * request, block until the phone replies with a PhotoCheckMessage, compare, return a state.
+	 *
+	 * targetClasses[i] with thresholds[i] selects transitions[i] when scores[class] >= threshold
+	 * (class names compared ignoring case). An empty targetClass is the "anything else" branch. If
+	 * nothing matches the request is sent again, like KeyboardInput. A reply that carries an error
+	 * says nothing about the photo, so it never takes a branch: the request is sent again and the
+	 * player stays on this check.
+	 */
+	public int PhotoCheck(String modelUrl, String[] targetClasses, double[] thresholds, int[] transitions) {
+		boolean retry = false;
+		while(true) {
+			block = true;
+			PhotoCheckMessage msg = new PhotoCheckMessage();
+			msg.modelUrl = modelUrl;
+			msg.targetClasses = targetClasses;
+			msg.thresholds = thresholds;
+			msg.retry = retry;
+			lastSentPacket = msg;
+			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/photoCheckRequest/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
+			combinedMessage.inputMessages.add(new InputMessage(MessageType.PHOTO_CHECK, msg));
+			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/combinedMessage/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  combinedMessage);
+			combinedMessage.outputMessages.clear();
+			combinedMessage.inputMessages.clear();
+			metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.NONE, Input.PHOTO_CHECK, MetricsService.convertMessage(msg));
+			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
+			int state;
+			while((state = block()) == -2) {}
+			if(state != -2 && state != -1) { return state; }
+			msg = (PhotoCheckMessage) blockMessage;
+			if(msg.error != null || msg.scores == null) {
+				logger.info("PhotoCheck for " + player.usernameClientData.username.usernameId + " failed on the phone: " + msg.error);
+				retry = false;
+				continue;
+			}
+			for(int i = 0; i < targetClasses.length; i++) {
+				if(targetClasses[i] == null || targetClasses[i].isEmpty()) { continue; }
+				for(Map.Entry<String, Double> score : msg.scores.entrySet()) {
+					if(score.getKey() != null && score.getKey().equalsIgnoreCase(targetClasses[i]) && score.getValue() != null && score.getValue() >= thresholds[i]) {
+						logger.info("PhotoCheck for " + player.usernameClientData.username.usernameId + " matched " + score.getKey() + " at " + score.getValue() + " (threshold " + thresholds[i] + ")");
+						return transitions[i];
+					}
+				}
+			}
+			logger.info("PhotoCheck for " + player.usernameClientData.username.usernameId + " matched nothing. Scores: " + msg.scores);
+			for(int i = 0; i < targetClasses.length; i++) {
+				if(targetClasses[i] != null && targetClasses[i].isEmpty()) {
+					return transitions[i];
+				}
+			}
+			retry = true;
+		}
+	}
+
 	public int RandomTransition(int[] randomStates) {
 		return RandomTransition(randomStates, null);
 	}
