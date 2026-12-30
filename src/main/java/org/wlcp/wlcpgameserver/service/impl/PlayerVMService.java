@@ -66,15 +66,22 @@ public class PlayerVMService extends Thread {
 	private Player player;
 	private String transpiledGame;
 	private ScriptEngine scriptEngine;
-	private boolean block = true;
-	private boolean reconnect = false;
-	private boolean shutdown = false;
-	private boolean timerElapsed = false;
-	private int timerElapsedNextState = 0;
+	//Set by other threads while the VM waits
+	private volatile boolean block = true;
+	private volatile boolean reconnect = false;
+	private volatile boolean shutdown = false;
+	private volatile boolean timerElapsed = false;
+	private volatile int timerElapsedNextState = 0;
+	private Timer timer = null;
 	private IMessage blockMessage = null;
 	private IMessage lastSentPacket = null;
 	private CombinedMessage combinedMessage = new CombinedMessage();
 	private Semaphore masterGlobalVariableMutex = new Semaphore(1);
+	/** Only used on the master VM. Goes up whenever a variable may have changed. */
+	private volatile int globalVariableChanges = 0;
+	/** The last sent packet while waiting for variables, so no answer from the phone matches it. */
+	private static final IMessage WAITING_FOR_VARIABLES = new IMessage() {};
+	private static final long VARIABLE_RECHECK_NANOSECONDS = 1_000_000_000L;
 	private final Random random = new Random();
 	
 	public void setupVariables(GameInstanceService gameInstanceService, Player player, String transpiledGame) {
@@ -271,11 +278,11 @@ public class PlayerVMService extends Thread {
 			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
 			int state;
 			while((state = block()) == -2) {}
-			if(state != -2 && state != -1) { return state; }
+			if(state != -2 && state != -1) { return leaveState(state); }
 			msg = (SingleButtonPressMessage) blockMessage;
 			for(int i = 0; i < buttons.length; i++) {
 				if(buttons[i].equals(Integer.toString(msg.buttonPress))) {
-					return transitions[i];
+					return leaveState(transitions[i]);
 				}
 			}
 		}
@@ -295,16 +302,16 @@ public class PlayerVMService extends Thread {
 			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
 			int state;
 			while((state = block()) == -2) {}
-			if(state != -2 && state != -1) { return state; }
+			if(state != -2 && state != -1) { return leaveState(state); }
 			msg = (SequenceButtonPressMessage) blockMessage;
 			for(int i = 0; i < buttons.length; i++) {
 				if(buttons[i].equals(msg.sequenceButtonPress)) {
-					return transitions[i];
+					return leaveState(transitions[i]);
 				}
 			}
 			for(int i = 0; i < buttons.length; i++) {
 				if(buttons[i].equals("")) {
-					return transitions[i];
+					return leaveState(transitions[i]);
 				}
 			}
 		}
@@ -324,16 +331,16 @@ public class PlayerVMService extends Thread {
 			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
 			int state;
 			while((state = block()) == -2) {}
-			if(state != -2 && state != -1) { return state; }
+			if(state != -2 && state != -1) { return leaveState(state); }
 			msg = (KeyboardInputMessage) blockMessage;
 			for(int i = 0; i < keyboardInput.length; i++) {
 				if(keyboardInput[i].equals(msg.keyboardInput)) {
-					return transitions[i];
+					return leaveState(transitions[i]);
 				}
 			}
 			for(int i = 0; i < keyboardInput.length; i++) {
 				if(keyboardInput[i].equals("")) {
-					return transitions[i];
+					return leaveState(transitions[i]);
 				}
 			}
 		}
@@ -369,7 +376,7 @@ public class PlayerVMService extends Thread {
 			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
 			int state;
 			while((state = block()) == -2) {}
-			if(state != -2 && state != -1) { return state; }
+			if(state != -2 && state != -1) { return leaveState(state); }
 			msg = (PhotoCheckMessage) blockMessage;
 			if(msg.error != null || msg.scores == null) {
 				logger.info("PhotoCheck for " + player.usernameClientData.username.usernameId + " failed on the phone: " + msg.error);
@@ -381,14 +388,14 @@ public class PlayerVMService extends Thread {
 				for(Map.Entry<String, Double> score : msg.scores.entrySet()) {
 					if(score.getKey() != null && score.getKey().equalsIgnoreCase(targetClasses[i]) && score.getValue() != null && score.getValue() >= thresholds[i]) {
 						logger.info("PhotoCheck for " + player.usernameClientData.username.usernameId + " matched " + score.getKey() + " at " + score.getValue() + " (threshold " + thresholds[i] + ")");
-						return transitions[i];
+						return leaveState(transitions[i]);
 					}
 				}
 			}
 			logger.info("PhotoCheck for " + player.usernameClientData.username.usernameId + " matched nothing. Scores: " + msg.scores);
 			for(int i = 0; i < targetClasses.length; i++) {
 				if(targetClasses[i] != null && targetClasses[i].isEmpty()) {
-					return transitions[i];
+					return leaveState(transitions[i]);
 				}
 			}
 			retry = true;
@@ -417,9 +424,9 @@ public class PlayerVMService extends Thread {
 			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
 			int state;
 			while((state = block()) == -2) {}
-			if(state != -2 && state != -1) { return state; }
+			if(state != -2 && state != -1) { return leaveState(state); }
 			msg = (EmptyMessage) blockMessage;
-			return randomStates[pickWeightedIndex(randomStates.length, probabilities)];
+			return leaveState(randomStates[pickWeightedIndex(randomStates.length, probabilities)]);
 		}
 	}
 
@@ -446,6 +453,43 @@ public class PlayerVMService extends Thread {
 		return random.nextInt(count);
 	}
 	
+	/**
+	 * Waits until one of the conditions is true and returns its state. The first match wins. Conditions
+	 * are JavaScript, run on the master VM, where the variables are. They are checked when a variable
+	 * changes, and once a second for conditions that depend on something else, such as the time.
+	 */
+	public int VariableCondition(String[] conditions, int[] transitions) throws ScriptException, InterruptedException {
+		lastSentPacket = WAITING_FOR_VARIABLES;
+		block = true;
+		//The phone has nothing to answer, but it needs the state's outputs
+		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/combinedMessage/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  combinedMessage);
+		combinedMessage.outputMessages.clear();
+		combinedMessage.inputMessages.clear();
+		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
+		PlayerVMService master = gameInstanceService.getMasterPlayerVMService();
+		boolean checked = false;
+		int checkedChanges = 0;
+		long checkedAt = 0;
+		while(true) {
+			//Read before checking, so a change during the check isn't missed
+			int changes = master.globalVariableChanges;
+			if(!checked || changes != checkedChanges || System.nanoTime() - checkedAt >= VARIABLE_RECHECK_NANOSECONDS) {
+				checked = true;
+				checkedChanges = changes;
+				checkedAt = System.nanoTime();
+				for(int i = 0; i < conditions.length; i++) {
+					if(master.isTrueMaster(conditions[i])) {
+						block = false;
+						metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.EXIT, scriptEngine);
+						return leaveState(transitions[i]);
+					}
+				}
+			}
+			int state = block();
+			if(state != -2) { return leaveState(state); }
+		}
+	}
+	
 	public void Delay(int delay) throws InterruptedException {
 		block = true;
 		TimerDurationMessage msg = new TimerDurationMessage();
@@ -470,21 +514,59 @@ public class PlayerVMService extends Thread {
 		lastSentPacket = msg;
 		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/timerDurationRequest/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 		combinedMessage.inputMessages.add(new InputMessage(MessageType.TIMER_DURATION, msg));
-		this.timerElapsedNextState = nextState;
-		Timer timer = new Timer("Timer");
-		timer.schedule(new TimerTask() {
-	        public void run() {
-	            timerElapsed = true;
-	        }}, delay * 1000);
+		startTimer(delay, nextState);
 		metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.NONE, Input.TIMER, MetricsService.convertMessage(msg));
 		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
 	}
 	
+	private synchronized void startTimer(int delay, int nextState) {
+		cancelTimer();
+		timerElapsedNextState = nextState;
+		Timer newTimer = new Timer("Timer");
+		timer = newTimer;
+		newTimer.schedule(new TimerTask() {
+	        public void run() {
+	        	synchronized(PlayerVMService.this) {
+	        		//It may have been cancelled just before this ran
+	        		if(timer == newTimer) {
+	        			timerElapsed = true;
+	        		}
+	        	}
+	        	newTimer.cancel();
+	        }}, delay * 1000);
+	}
+	
+	private synchronized void cancelTimer() {
+		if(timer != null) {
+			timer.cancel();
+			timer = null;
+		}
+		timerElapsed = false;
+	}
+	
+	/** Every wait ends here, so that a time-out only applies to the state that set it. */
+	private int leaveState(int nextState) {
+		cancelTimer();
+		return nextState;
+	}
+	
+	/** Whether a condition holds. It may be any value JavaScript takes as true. */
+	private boolean isTrueMaster(String condition) throws ScriptException, InterruptedException {
+		masterGlobalVariableMutex.acquire();
+		try {
+			return Boolean.TRUE.equals(scriptEngine.eval("!!(" + condition + "\n)"));
+		} finally {
+			masterGlobalVariableMutex.release();
+		}
+	}
+	
 	public Object getGlobalVariableMaster(String variableName) throws ScriptException, InterruptedException {
 		masterGlobalVariableMutex.acquire();
-		Object value = scriptEngine.eval("FSMGame." + variableName);
-		masterGlobalVariableMutex.release();
-		return value;
+		try {
+			return scriptEngine.eval("FSMGame." + variableName);
+		} finally {
+			masterGlobalVariableMutex.release();
+		}
 	}
 
 	public Object getGlobalVariable(String variableName) throws ScriptException, InterruptedException {
@@ -493,9 +575,12 @@ public class PlayerVMService extends Thread {
 
 	public Object setGlobalVariableMaster(String expression) throws ScriptException, InterruptedException {
 		masterGlobalVariableMutex.acquire();
-		Object value = scriptEngine.eval(expression);
-		masterGlobalVariableMutex.release();
-		return value;
+		try {
+			return scriptEngine.eval(expression);
+		} finally {
+			globalVariableChanges++;
+			masterGlobalVariableMutex.release();
+		}
 	}
 
 	public Object setGlobalVariable(String expression) throws ScriptException, InterruptedException {
