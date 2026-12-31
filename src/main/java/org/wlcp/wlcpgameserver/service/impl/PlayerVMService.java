@@ -2,9 +2,8 @@ package org.wlcp.wlcpgameserver.service.impl;
 
 import java.util.Map;
 import java.util.Random;
-import java.util.Timer;
-import java.util.TimerTask;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 import javax.script.Invocable;
 import javax.script.ScriptEngine;
@@ -17,8 +16,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Scope;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Controller;
-import org.wlcp.wlcpgameserver.datamodel.enums.GameStatus;
-import org.wlcp.wlcpgameserver.datamodel.master.GameInstancePlayer;
 import org.wlcp.wlcpgameserver.dto.messages.DisplayPhotoMessage;
 import org.wlcp.wlcpgameserver.dto.messages.DisplayTextMessage;
 import org.wlcp.wlcpgameserver.dto.messages.EmptyMessage;
@@ -42,11 +39,15 @@ import org.wlcp.wlcpgameserver.feignclient.dto.LogEventGamePlayerCommunicationDt
 import org.wlcp.wlcpgameserver.feignclient.dto.LogEventGamePlayerServerEventDto.Event;
 import org.wlcp.wlcpgameserver.feignclient.dto.LogEventGamePlayerServerEventDto.Type;
 import org.wlcp.wlcpgameserver.model.Player;
-import org.wlcp.wlcpgameserver.repository.GameInstanceRepository;
 import org.wlcp.wlcpgameserver.service.MetricsService;
 
 import org.openjdk.nashorn.api.scripting.JSObject;
 
+/**
+ * Runs the game script for one player. Only this VM's own thread runs the script and uses its engine,
+ * apart from the master VM's engine, which is used under masterGlobalVariableMutex. Other threads only
+ * leave messages for it: unblock, reconnect and shutdown.
+ */
 @Controller
 @Scope("prototype")
 public class PlayerVMService extends Thread {
@@ -57,30 +58,43 @@ public class PlayerVMService extends Thread {
 	SimpMessagingTemplate messageTemplate;
 	
 	@Autowired
-	private GameInstanceRepository gameInstanceRepository;
-	
-	@Autowired
 	private MetricsService metricsService;
 	
 	private GameInstanceService gameInstanceService;
 	private Player player;
 	private String transpiledGame;
 	private ScriptEngine scriptEngine;
-	//Set by other threads while the VM waits
-	private volatile boolean block = true;
-	private volatile boolean reconnect = false;
-	private volatile boolean shutdown = false;
-	private volatile boolean timerElapsed = false;
-	private volatile int timerElapsedNextState = 0;
-	private Timer timer = null;
-	private IMessage blockMessage = null;
-	private IMessage lastSentPacket = null;
+	
+	/** Guards the messages other threads leave for the VM. Never held while running script or sending. */
+	private final Object lock = new Object();
+	/** What the phone was asked for, until it answers. Null when no answer is expected. */
+	private IMessage expected = null;
+	private IMessage received = null;
+	private boolean reconnect = false;
+	private boolean shutdown = false;
+	private boolean ended = false;
+	
+	//Only used by the VM's thread
+	private boolean loaded = false;
+	private IMessage answer = null;
+	private boolean timeOutSet = false;
+	private long timeOutAt = 0;
+	private int timeOutNextState = 0;
+	private String[] stateNames = null;
+	
+	/** Why the master VM couldn't load the game. Read after its thread has ended. */
+	private Throwable loadFailure = null;
+	
+	//What await returns when it doesn't return the next state
+	private static final int ANSWERED = Integer.MIN_VALUE;
+	private static final int STILL_WAITING = Integer.MIN_VALUE + 1;
+	private static final int STOPPED = -3;
+	private static final long VARIABLE_POLL_NANOSECONDS = 17_000_000L;
+	
 	private CombinedMessage combinedMessage = new CombinedMessage();
 	private Semaphore masterGlobalVariableMutex = new Semaphore(1);
 	/** Only used on the master VM. Goes up whenever a variable may have changed. */
 	private volatile int globalVariableChanges = 0;
-	/** The last sent packet while waiting for variables, so no answer from the phone matches it. */
-	private static final IMessage WAITING_FOR_VARIABLES = new IMessage() {};
 	private static final long VARIABLE_RECHECK_NANOSECONDS = 1_000_000_000L;
 	private final Random random = new Random();
 	
@@ -94,104 +108,234 @@ public class PlayerVMService extends Thread {
 
 	@Override
 	public void run() {
-		try {
-			startVM();
-			endOfGame();
-		} catch (NoSuchMethodException e) {
-			// TODO Auto-generated catch block
-			e.printStackTrace();
-		} catch (ScriptException e) {
-			// TODO Auto-generated catch block
-			e.printStackTrace();
+		if(isMaster()) {
+			//Its engine only holds the variables, the script never plays
+			try {
+				loadGame();
+			} catch (Throwable t) {
+				loadFailure = t;
+			}
+			return;
+		}
+		play();
+	}
+	
+	private boolean isMaster() {
+		return player.teamPlayer.team < 0;
+	}
+	
+	/** Waits until the master VM has the variables. */
+	public void awaitMaster(long milliseconds) throws InterruptedException {
+		join(milliseconds);
+		if(isAlive()) {
+			throw new IllegalStateException("The master VM took too long to load the game");
+		}
+		if(loadFailure != null) {
+			throw new IllegalStateException("The master VM couldn't load the game", loadFailure);
 		}
 	}
 	
-	private void startVM() throws ScriptException, NoSuchMethodException {
+	/** Plays to the end, and again from the last state if the player reconnected meanwhile. */
+	private void play() {
+		while(true) {
+			try {
+				if(loaded) {
+					prepareLastState();
+				} else {
+					loadGame();
+				}
+				stopScriptIfShutdown();
+				((Invocable) scriptEngine).invokeMethod(scriptEngine.get("FSMGame"), "start");
+			} catch (Throwable t) {
+				//The player is told below that the game ended, so their screen doesn't just freeze
+				logger.error("The game of " + getName() + " stopped because of an error", t);
+			}
+			try {
+				endOfGame();
+			} catch (Throwable t) {
+				logger.error("The end of the game of " + getName() + " could not be handled", t);
+			}
+			synchronized(lock) {
+				if(!reconnect || shutdown) {
+					ended = true;
+					lock.notifyAll();
+					return;
+				}
+				reconnect = false;
+			}
+		}
+	}
+	
+	private void loadGame() throws ScriptException, NoSuchMethodException {
 		scriptEngine = new ScriptEngineManager().getEngineByName("nashorn");
 		scriptEngine.eval(transpiledGame);
 		scriptEngine.eval("FSMGame.gameInstanceId = " + gameInstanceService.getGameInstance().getGameInstanceId() + ";");
-		Object json = scriptEngine.get("FSMGame");
 		Invocable invocable = (Invocable) scriptEngine;
 		invocable.invokeFunction("SetGameVariables", gameInstanceService.getGameInstance().getGameInstanceId(), player.teamPlayer.team + 1, player.teamPlayer.player + 1, this);
-		invocable.invokeMethod(json, "start");
+		loaded = true;
+	}
+	
+	/** After the game has ended, for a player who reconnects. */
+	private void prepareLastState() throws ScriptException {
+		cancelTimer();
+		combinedMessage.outputMessages.clear();
+		combinedMessage.inputMessages.clear();
+		gotoSameState();
+		scriptEngine.eval("FSMGame.running = true;");
 	}
 	
 	private void endOfGame() {
-		for(GameInstancePlayer player : gameInstanceService.getGameInstance().getPlayers()) {
-			if(player.getUsernameId().equals(this.player.usernameClientData.username.usernameId)) {
-				player.setGameStatus(GameStatus.GAME_ENDED);
-				gameInstanceRepository.save(gameInstanceService.getGameInstance());
-				messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/gameEnded/" + this.player.usernameClientData.username.usernameId + "/" + this.player.teamPlayer.team + "/" + this.player.teamPlayer.player,  "{}");
-				break;
-			}
-		}
+		//First, so the player is told even if saving fails
+		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/gameEnded/" + this.player.usernameClientData.username.usernameId + "/" + this.player.teamPlayer.team + "/" + this.player.teamPlayer.player,  "{}");
+		gameInstanceService.playerEnded(this.player);
 	}
 	
+	/** Asks the VM to stop. It does so on its own thread, see awaitEnd. */
 	public void shutdown() {
-		
-		//Set the running variable to false
-		try {
-			scriptEngine.eval("FSMGame.running = false;");
-		} catch (ScriptException e) {
-			// TODO Auto-generated catch block
-			e.printStackTrace();
+		synchronized(lock) {
+			shutdown = true;
+			lock.notifyAll();
 		}
-		
-		//Shutdown
-		shutdown = true;
 	}
 	
-	private int block() {
-		if(block) {
-			if(reconnect) {
-				unblock(null);
-				reconnect = false;
-				return gotoSameState();
+	/** Waits for the VM to end. Returns false if it hasn't by the deadline, a System.nanoTime. */
+	public boolean awaitEnd(long deadline) throws InterruptedException {
+		synchronized(lock) {
+			while(!ended) {
+				long left = deadline - System.nanoTime();
+				if(left <= 0) { return false; }
+				TimeUnit.NANOSECONDS.timedWait(lock, left);
 			}
-			if(shutdown) {
-				return - 3;
-			}
-			if(timerElapsed) {
-				timerElapsed = false;
-				return timerElapsedNextState;
-			}
+			return true;
+		}
+	}
+	
+	/** Ends the script's loop after the current state, if the VM was asked to stop. */
+	private boolean stopScriptIfShutdown() {
+		synchronized(lock) {
+			if(!shutdown) { return false; }
+		}
+		if(scriptEngine != null) {
 			try {
-				Thread.sleep(17);
-			} catch (InterruptedException e) {
-				e.printStackTrace();
+				scriptEngine.eval("FSMGame.running = false;");
+			} catch (ScriptException e) {
+				throw new IllegalStateException("Unable to stop the script", e);
 			}
-			return -2;
 		}
-		return -1;
+		return true;
 	}
 	
+	/** Call before asking the phone. Answers to anything earlier are dropped. */
+	private void expect(IMessage message) {
+		synchronized(lock) {
+			expected = message;
+			received = null;
+		}
+	}
+	
+	/** Waits for the phone's answer, a reconnect, the state's time-out or a shutdown. */
+	private int await() {
+		return await(Long.MAX_VALUE);
+	}
+	
+	/**
+	 * Returns ANSWERED with the message in answer, STILL_WAITING if nothing happened in the given time,
+	 * or else the next state.
+	 */
+	private int await(long nanoseconds) {
+		long started = System.nanoTime();
+		int state;
+		synchronized(lock) {
+			while(true) {
+				if(shutdown) {
+					state = STOPPED;
+					break;
+				}
+				if(received != null) {
+					answer = received;
+					received = null;
+					state = ANSWERED;
+					break;
+				}
+				if(reconnect) {
+					reconnect = false;
+					expected = null;
+					state = STILL_WAITING;
+					break;
+				}
+				long now = System.nanoTime();
+				if(timeOutSet && timeOutAt - now <= 0) {
+					expected = null;
+					return timeOutNextState;
+				}
+				long left = nanoseconds - (now - started);
+				if(left <= 0) { return STILL_WAITING; }
+				if(timeOutSet) { left = Math.min(left, timeOutAt - now); }
+				try {
+					TimeUnit.NANOSECONDS.timedWait(lock, left);
+				} catch (InterruptedException e) {
+					//Nothing interrupts a VM but the server stopping
+					shutdown = true;
+				}
+			}
+		}
+		if(state == STOPPED) {
+			stopScriptIfShutdown();
+			return STOPPED;
+		}
+		logEvent(Type.TRANSITION, Event.EXIT);
+		return state == ANSWERED ? ANSWERED : gotoSameState();
+	}
+	
+	/** The phone's answer. Dropped unless the VM is waiting for one of this kind and has none yet. */
 	public void unblock(IMessage message) {
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.EXIT, scriptEngine);
-		if(message == null || lastSentPacket == null) { block = false; blockMessage = null; return;}
-		if(message.getClass().equals(lastSentPacket.getClass())) {
-			block = false;
-			blockMessage = message;
+		synchronized(lock) {
+			if(message != null && expected != null && message.getClass().equals(expected.getClass())) {
+				expected = null;
+				received = message;
+				lock.notifyAll();
+			}
 		}
 	}
 	
+	/** Shows the current state again, or the last one if the game has ended. */
 	public void reconnect() {
-		if(block) {
-			reconnect = true;
-		} else {
-			gotoSameState();
-			try {
-				scriptEngine.eval("FSMGame.running = true");
-				Invocable invocable = (Invocable) scriptEngine;
-				invocable.invokeMethod(scriptEngine.get("FSMGame"), "start");
-			} catch (NoSuchMethodException | ScriptException e) {
-				// TODO Auto-generated catch block
-				e.printStackTrace();
+		synchronized(lock) {
+			if(shutdown) { return; }
+			if(!ended) {
+				reconnect = true;
+				lock.notifyAll();
+				return;
+			}
+			ended = false;
+		}
+		new Thread(this::play, getName()).start();
+	}
+	
+	/** Reads the script's state here, on the VM's thread, because metrics runs on another. */
+	private void logEvent(Type type, Event event) {
+		Integer state = null;
+		Integer oldState = null;
+		boolean running = false;
+		String stateName = null;
+		if(scriptEngine != null && scriptEngine.get("FSMGame") instanceof JSObject game) {
+			state = game.getMember("state") instanceof Number number ? (Integer) number.intValue() : null;
+			oldState = game.getMember("oldState") instanceof Number number ? (Integer) number.intValue() : null;
+			running = Boolean.TRUE.equals(game.getMember("running"));
+			if(stateNames == null && scriptEngine.get("states") instanceof JSObject states) {
+				stateNames = states.keySet().toArray(new String[0]);
+			}
+			if(state != null && stateNames != null && state >= 0 && state < stateNames.length) {
+				stateName = stateNames[state];
 			}
 		}
+		if(state == null || oldState == null) { return; }
+		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, type, event, state, oldState, running, stateName);
 	}
 	
 	public void NoState() {
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.STATE, Event.ENTER, scriptEngine);
+		stopScriptIfShutdown();
+		logEvent(Type.STATE, Event.ENTER);
 		NoStateMessage msg = new NoStateMessage();
 		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/noState/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 		combinedMessage.outputMessages.add(new OutputMessage(MessageType.NO_STATE, msg));
@@ -199,53 +343,57 @@ public class PlayerVMService extends Thread {
 		combinedMessage.outputMessages.clear();
 		combinedMessage.inputMessages.clear();
 		metricsService.logServerCommunication(gameInstanceService.getGameInstance().getGameInstanceId(), player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.NONE, Input.NONE, "No State");
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.STATE, Event.EXIT, scriptEngine);
+		logEvent(Type.STATE, Event.EXIT);
 	}
 	
 	public void DisplayText(String text) throws ScriptException {
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.STATE, Event.ENTER, scriptEngine);
+		stopScriptIfShutdown();
+		logEvent(Type.STATE, Event.ENTER);
 		DisplayTextMessage msg = new DisplayTextMessage();
 		msg.displayText = text;
 		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/displayText/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 		combinedMessage.outputMessages.add(new OutputMessage(MessageType.DISPLAY_TEXT, msg));
 		metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.DISPLAY_TEXT, Input.NONE, MetricsService.convertMessage(msg));
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.STATE, Event.EXIT, scriptEngine);
+		logEvent(Type.STATE, Event.EXIT);
 	}
 	
 	public void DisplayPhoto(String url, int scale) {
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.STATE, Event.ENTER, scriptEngine);
+		stopScriptIfShutdown();
+		logEvent(Type.STATE, Event.ENTER);
 		DisplayPhotoMessage msg = new DisplayPhotoMessage();
 		msg.url = url;
 		msg.scale = scale;
 		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/displayPhoto/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 		combinedMessage.outputMessages.add(new OutputMessage(MessageType.DISPLAY_PHOTO, msg));
 		metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.DISPLAY_PHOTO, Input.NONE, MetricsService.convertMessage(msg));
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.STATE, Event.EXIT, scriptEngine);
+		logEvent(Type.STATE, Event.EXIT);
 	}
 	
 	public void PlaySound(String url) {
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.STATE, Event.ENTER, scriptEngine);
+		stopScriptIfShutdown();
+		logEvent(Type.STATE, Event.ENTER);
 		PlaySoundMessage msg = new PlaySoundMessage();
 		msg.url = url;
 		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/playSound/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 		combinedMessage.outputMessages.add(new OutputMessage(MessageType.PLAY_SOUND, msg));
 		metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.PLAY_SOUND, Input.NONE, MetricsService.convertMessage(msg));
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.STATE, Event.EXIT, scriptEngine);
+		logEvent(Type.STATE, Event.EXIT);
 	} 
 	
 	public void PlayVideo(String url) {
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.STATE, Event.ENTER, scriptEngine);
+		stopScriptIfShutdown();
+		logEvent(Type.STATE, Event.ENTER);
 		PlayVideoMessage msg = new PlayVideoMessage();
 		msg.url = url;
 		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/playVideo/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 		combinedMessage.outputMessages.add(new OutputMessage(MessageType.PLAY_VIDEO, msg));
 		metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.PLAY_VIDEO, Input.NONE, MetricsService.convertMessage(msg));
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.STATE, Event.EXIT, scriptEngine);
+		logEvent(Type.STATE, Event.EXIT);
 	}
 		
 	
 	public void NoTransition() {
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
+		logEvent(Type.TRANSITION, Event.ENTER);
 		NoTransitionMessage msg = new NoTransitionMessage();
 		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/noTransition/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 		combinedMessage.inputMessages.add(new InputMessage(MessageType.NO_TRANSITION, msg));
@@ -254,7 +402,7 @@ public class PlayerVMService extends Thread {
 		combinedMessage.inputMessages.clear();
 		try {
 			metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.NONE, Input.NONE, "No Transition");
-			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.EXIT, scriptEngine);
+			logEvent(Type.TRANSITION, Event.EXIT);
 		} catch (Exception e) {
 			
 		}
@@ -262,24 +410,22 @@ public class PlayerVMService extends Thread {
 
 	public int SingleButtonPress(String[] buttons, int[] transitions, String[] labels) {
 		while(true) {
-			block = true;
 			SingleButtonPressMessage msg = new SingleButtonPressMessage();
 			msg.label1 = labels[0];
 			msg.label2 = labels[1];
 			msg.label3 = labels[2];
 			msg.label4 = labels[3];
-			lastSentPacket = msg;
+			expect(msg);
 			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/singleButtonPressRequest/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 			combinedMessage.inputMessages.add(new InputMessage(MessageType.SINGLE_BUTTON_PRESS, msg));
 			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/combinedMessage/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  combinedMessage);
 			combinedMessage.outputMessages.clear();
 			combinedMessage.inputMessages.clear();
 			metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.NONE, Input.SINGLE_BUTTON_PRESS, MetricsService.convertMessage(msg));
-			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
-			int state;
-			while((state = block()) == -2) {}
-			if(state != -2 && state != -1) { return leaveState(state); }
-			msg = (SingleButtonPressMessage) blockMessage;
+			logEvent(Type.TRANSITION, Event.ENTER);
+			int state = await();
+			if(state != ANSWERED) { return leaveState(state); }
+			msg = (SingleButtonPressMessage) answer;
 			for(int i = 0; i < buttons.length; i++) {
 				if(buttons[i].equals(Integer.toString(msg.buttonPress))) {
 					return leaveState(transitions[i]);
@@ -290,20 +436,18 @@ public class PlayerVMService extends Thread {
 	
 	public int SequenceButtonPress(String[] buttons, int[] transitions) {
 		while(true) {
-			block = true;
 			SequenceButtonPressMessage msg = new SequenceButtonPressMessage();
-			lastSentPacket = msg;
+			expect(msg);
 			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/sequenceButtonPressRequest/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 			combinedMessage.inputMessages.add(new InputMessage(MessageType.SEQUENCE_BUTTON_PRESS, msg));
 			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/combinedMessage/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  combinedMessage);
 			combinedMessage.outputMessages.clear();
 			combinedMessage.inputMessages.clear();
 			metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.NONE, Input.SEQUENCE_BUTTON_PRESS, MetricsService.convertMessage(msg));
-			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
-			int state;
-			while((state = block()) == -2) {}
-			if(state != -2 && state != -1) { return leaveState(state); }
-			msg = (SequenceButtonPressMessage) blockMessage;
+			logEvent(Type.TRANSITION, Event.ENTER);
+			int state = await();
+			if(state != ANSWERED) { return leaveState(state); }
+			msg = (SequenceButtonPressMessage) answer;
 			for(int i = 0; i < buttons.length; i++) {
 				if(buttons[i].equals(msg.sequenceButtonPress)) {
 					return leaveState(transitions[i]);
@@ -319,20 +463,18 @@ public class PlayerVMService extends Thread {
 	
 	public int KeyboardInput(String[] keyboardInput, int[] transitions) {
 		while(true) {
-			block = true;
 			KeyboardInputMessage msg = new KeyboardInputMessage();
-			lastSentPacket = msg;
+			expect(msg);
 			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/keyboardInputRequest/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 			combinedMessage.inputMessages.add(new InputMessage(MessageType.KEYBOARD_INPUT, msg));
 			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/combinedMessage/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  combinedMessage);
 			combinedMessage.outputMessages.clear();
 			combinedMessage.inputMessages.clear();
 			metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.NONE, Input.KEYBOARD_INPUT, MetricsService.convertMessage(msg));
-			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
-			int state;
-			while((state = block()) == -2) {}
-			if(state != -2 && state != -1) { return leaveState(state); }
-			msg = (KeyboardInputMessage) blockMessage;
+			logEvent(Type.TRANSITION, Event.ENTER);
+			int state = await();
+			if(state != ANSWERED) { return leaveState(state); }
+			msg = (KeyboardInputMessage) answer;
 			for(int i = 0; i < keyboardInput.length; i++) {
 				if(keyboardInput[i].equals(msg.keyboardInput)) {
 					return leaveState(transitions[i]);
@@ -360,24 +502,22 @@ public class PlayerVMService extends Thread {
 	public int PhotoCheck(String modelUrl, String[] targetClasses, double[] thresholds, int[] transitions) {
 		boolean retry = false;
 		while(true) {
-			block = true;
 			PhotoCheckMessage msg = new PhotoCheckMessage();
 			msg.modelUrl = modelUrl;
 			msg.targetClasses = targetClasses;
 			msg.thresholds = thresholds;
 			msg.retry = retry;
-			lastSentPacket = msg;
+			expect(msg);
 			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/photoCheckRequest/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 			combinedMessage.inputMessages.add(new InputMessage(MessageType.PHOTO_CHECK, msg));
 			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/combinedMessage/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  combinedMessage);
 			combinedMessage.outputMessages.clear();
 			combinedMessage.inputMessages.clear();
 			metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.NONE, Input.PHOTO_CHECK, MetricsService.convertMessage(msg));
-			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
-			int state;
-			while((state = block()) == -2) {}
-			if(state != -2 && state != -1) { return leaveState(state); }
-			msg = (PhotoCheckMessage) blockMessage;
+			logEvent(Type.TRANSITION, Event.ENTER);
+			int state = await();
+			if(state != ANSWERED) { return leaveState(state); }
+			msg = (PhotoCheckMessage) answer;
 			if(msg.error != null || msg.scores == null) {
 				logger.info("PhotoCheck for " + player.usernameClientData.username.usernameId + " failed on the phone: " + msg.error);
 				retry = false;
@@ -412,20 +552,18 @@ public class PlayerVMService extends Thread {
 	 */
 	public int RandomTransition(int[] randomStates, double[] probabilities) {
 		while(true) {
-			block = true;
 			EmptyMessage msg = new EmptyMessage();
-			lastSentPacket = msg;
+			expect(msg);
 			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/randomInputRequest/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 			combinedMessage.inputMessages.add(new InputMessage(MessageType.RANDOM, msg));
 			messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/combinedMessage/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  combinedMessage);
 			combinedMessage.outputMessages.clear();
 			combinedMessage.inputMessages.clear();
 			metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.NONE, Input.RANDOM, MetricsService.convertMessage(msg));
-			metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
-			int state;
-			while((state = block()) == -2) {}
-			if(state != -2 && state != -1) { return leaveState(state); }
-			msg = (EmptyMessage) blockMessage;
+			logEvent(Type.TRANSITION, Event.ENTER);
+			int state = await();
+			if(state != ANSWERED) { return leaveState(state); }
+			msg = (EmptyMessage) answer;
 			return leaveState(randomStates[pickWeightedIndex(randomStates.length, probabilities)]);
 		}
 	}
@@ -459,18 +597,19 @@ public class PlayerVMService extends Thread {
 	 * changes, and once a second for conditions that depend on something else, such as the time.
 	 */
 	public int VariableCondition(String[] conditions, int[] transitions) throws ScriptException, InterruptedException {
-		lastSentPacket = WAITING_FOR_VARIABLES;
-		block = true;
+		expect(null);
 		//The phone has nothing to answer, but it needs the state's outputs
 		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/combinedMessage/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  combinedMessage);
 		combinedMessage.outputMessages.clear();
 		combinedMessage.inputMessages.clear();
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
+		logEvent(Type.TRANSITION, Event.ENTER);
 		PlayerVMService master = gameInstanceService.getMasterPlayerVMService();
 		boolean checked = false;
 		int checkedChanges = 0;
 		long checkedAt = 0;
 		while(true) {
+			//Before checking, as states that wait for nothing can go round for ever
+			if(stopScriptIfShutdown()) { return leaveState(STOPPED); }
 			//Read before checking, so a change during the check isn't missed
 			int changes = master.globalVariableChanges;
 			if(!checked || changes != checkedChanges || System.nanoTime() - checkedAt >= VARIABLE_RECHECK_NANOSECONDS) {
@@ -479,69 +618,56 @@ public class PlayerVMService extends Thread {
 				checkedAt = System.nanoTime();
 				for(int i = 0; i < conditions.length; i++) {
 					if(master.isTrueMaster(conditions[i])) {
-						block = false;
-						metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.EXIT, scriptEngine);
+						logEvent(Type.TRANSITION, Event.EXIT);
 						return leaveState(transitions[i]);
 					}
 				}
 			}
-			int state = block();
-			if(state != -2) { return leaveState(state); }
+			int state = await(VARIABLE_POLL_NANOSECONDS);
+			if(state != STILL_WAITING) { return leaveState(state); }
 		}
 	}
 	
 	public void Delay(int delay) throws InterruptedException {
-		block = true;
+		expect(null);
 		TimerDurationMessage msg = new TimerDurationMessage();
 		msg.duration = delay;
-		lastSentPacket = msg;
 		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/timerDurationRequest/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 		combinedMessage.inputMessages.add(new InputMessage(MessageType.TIMER_DURATION, msg));
 		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/combinedMessage/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  combinedMessage);
 		combinedMessage.outputMessages.clear();
 		combinedMessage.inputMessages.clear();
 		metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.NONE, Input.TIMER, MetricsService.convertMessage(msg));
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
-		Thread.sleep(delay * 1000);
-		block = false;
-		return;
+		logEvent(Type.TRANSITION, Event.ENTER);
+		long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(delay);
+		synchronized(lock) {
+			long left;
+			while(!shutdown && (left = until - System.nanoTime()) > 0) {
+				TimeUnit.NANOSECONDS.timedWait(lock, left);
+			}
+		}
+		stopScriptIfShutdown();
 	}
 	
 	public void Timer(int delay, int nextState) {
 		TimerDurationMessage msg = new TimerDurationMessage();
 		msg.duration = delay;
 		msg.isTimer = true;
-		lastSentPacket = msg;
 		messageTemplate.convertAndSend("/subscription/gameInstance/" + gameInstanceService.getGameInstance().getGameInstanceId() + "/timerDurationRequest/" + player.usernameClientData.username.usernameId + "/" + player.teamPlayer.team + "/" + player.teamPlayer.player,  msg);
 		combinedMessage.inputMessages.add(new InputMessage(MessageType.TIMER_DURATION, msg));
 		startTimer(delay, nextState);
 		metricsService.logServerCommunication(gameInstanceService.getStartLoggingGameInstanceDto().id, player.teamPlayer.team, player.teamPlayer.player, DataDirection.SERVER_SEND, Output.NONE, Input.TIMER, MetricsService.convertMessage(msg));
-		metricsService.logServerEvent(gameInstanceService.getStartLoggingGameInstanceDto().id, player, Type.TRANSITION, Event.ENTER, scriptEngine);
+		logEvent(Type.TRANSITION, Event.ENTER);
 	}
 	
-	private synchronized void startTimer(int delay, int nextState) {
-		cancelTimer();
-		timerElapsedNextState = nextState;
-		Timer newTimer = new Timer("Timer");
-		timer = newTimer;
-		newTimer.schedule(new TimerTask() {
-	        public void run() {
-	        	synchronized(PlayerVMService.this) {
-	        		//It may have been cancelled just before this ran
-	        		if(timer == newTimer) {
-	        			timerElapsed = true;
-	        		}
-	        	}
-	        	newTimer.cancel();
-	        }}, delay * 1000);
+	private void startTimer(int delay, int nextState) {
+		timeOutAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(delay);
+		timeOutNextState = nextState;
+		timeOutSet = true;
 	}
 	
-	private synchronized void cancelTimer() {
-		if(timer != null) {
-			timer.cancel();
-			timer = null;
-		}
-		timerElapsed = false;
+	private void cancelTimer() {
+		timeOutSet = false;
 	}
 	
 	/** Every wait ends here, so that a time-out only applies to the state that set it. */
@@ -570,6 +696,7 @@ public class PlayerVMService extends Thread {
 	}
 
 	public Object getGlobalVariable(String variableName) throws ScriptException, InterruptedException {
+		stopScriptIfShutdown();
 		return gameInstanceService.getMasterPlayerVMService().getGlobalVariableMaster(variableName);
 	}
 
@@ -584,6 +711,7 @@ public class PlayerVMService extends Thread {
 	}
 
 	public Object setGlobalVariable(String expression) throws ScriptException, InterruptedException {
+		stopScriptIfShutdown();
 		return gameInstanceService.getMasterPlayerVMService().setGlobalVariableMaster(expression);
 	}
 

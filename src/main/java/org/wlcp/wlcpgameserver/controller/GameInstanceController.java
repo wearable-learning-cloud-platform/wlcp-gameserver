@@ -20,7 +20,6 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.wlcp.wlcpgameserver.datamodel.master.GameInstance;
-import org.wlcp.wlcpgameserver.datamodel.master.GameInstancePlayer;
 import org.wlcp.wlcpgameserver.dto.GameDto;
 import org.wlcp.wlcpgameserver.dto.StartDebugGameInstanceDto;
 import org.wlcp.wlcpgameserver.dto.StartGameInstanceDto;
@@ -58,6 +57,7 @@ public class GameInstanceController {
 	@Value("${security.jwt-token}")
 	private String jwtToken;
 	
+	/** The running instances. Only add one after startAndWait, when it has an id and can be played. */
 	public CopyOnWriteArrayList<GameInstanceService> gameInstances = new CopyOnWriteArrayList<GameInstanceService>();
 	
 	@GetMapping("/gameInstances")
@@ -77,9 +77,12 @@ public class GameInstanceController {
 		if(gameDto != null && usernameDto != null) {
 			GameInstanceService service = context.getBean(GameInstanceService.class);
 			service.setupVariables(gameDto, usernameDto, false, false);
-			service.start();
+			try {
+				service.startAndWait();
+			} catch (IllegalStateException e) {
+				return new ResponseEntity<Object>(e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+			}
 			gameInstances.add(service);
-			service.done.await();
 			return new ResponseEntity<Object>(service.getGameInstance(), HttpStatus.OK);
 		} else {
 			return new ResponseEntity<Object>("The game " + startGameInstanceDto.gameId + " username " + startGameInstanceDto.usernameId + " does not exist, so an insance could not be started!", HttpStatus.INTERNAL_SERVER_ERROR);
@@ -114,20 +117,16 @@ public class GameInstanceController {
 						break;
 					}
 				}
-				GameInstanceService service = context.getBean(GameInstanceService.class);
-				service.setupVariables(gameDto, usernameDto, true, startDebugGameInstance.archivedGame);
-				service.start();
-				gameInstances.add(service);
-				service.done.await();
-				return ResponseEntity.status(HttpStatus.OK).body(service.getGameInstance().getGameInstanceId());
-			} else {
-				GameInstanceService service = context.getBean(GameInstanceService.class);
-				service.setupVariables(gameDto, usernameDto, true, startDebugGameInstance.archivedGame);
-				service.start();
-				gameInstances.add(service);
-				service.done.await();
-				return ResponseEntity.status(HttpStatus.OK).body(service.getGameInstance().getGameInstanceId());
 			}
+			GameInstanceService service = context.getBean(GameInstanceService.class);
+			service.setupVariables(gameDto, usernameDto, true, startDebugGameInstance.archivedGame);
+			try {
+				service.startAndWait();
+			} catch (IllegalStateException e) {
+				return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(-1);
+			}
+			gameInstances.add(service);
+			return ResponseEntity.status(HttpStatus.OK).body(service.getGameInstance().getGameInstanceId());
 		}
 		return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(-1);
 	}
@@ -137,8 +136,9 @@ public class GameInstanceController {
 		if(gameInstanceRepository.existsById(stopGameInstanceDto.gameInstanceId)) {
 			for(GameInstanceService instance : gameInstances) {
 				if(instance.getGameInstance().getGameInstanceId().equals(stopGameInstanceDto.gameInstanceId)) {
-					instance.shutdown();
+					boolean stopped = instance.shutdown();
 					gameInstances.remove(instance);
+					if(!stopped) { break; }
 					return new ResponseEntity<Object>(instance.getGameInstance(), HttpStatus.OK);
 				}
 			}
@@ -155,14 +155,12 @@ public class GameInstanceController {
 		usernameDto.usernameId = usernameId;
 		for(GameInstanceService gameInstance : gameInstances) {
 			if(gameInstance.getGameInstance().getGameInstanceId().equals(gameInstanceId)) {
-				for(GameInstancePlayer player : gameInstance.getGameInstance().getPlayers()) {
-					if(player.getUsernameId().equals(usernameDto.usernameId)) {
-						List<PlayerAvaliableMessage> msgs = gameInstance.getTeamsAndPlayers(usernameId);
-						for(PlayerAvaliableMessage msg : msgs) {
-							msg.type = PlayerAvaliableMessage.Type.USERNAME_EXISTS;
-						}
-						return ResponseEntity.status(HttpStatus.OK).body(msgs);
+				if(gameInstance.hasJoined(usernameDto.usernameId)) {
+					List<PlayerAvaliableMessage> msgs = gameInstance.getTeamsAndPlayers(usernameId);
+					for(PlayerAvaliableMessage msg : msgs) {
+						msg.type = PlayerAvaliableMessage.Type.USERNAME_EXISTS;
 					}
+					return ResponseEntity.status(HttpStatus.OK).body(msgs);
 				}
 				return ResponseEntity.status(HttpStatus.OK).body(gameInstance.getTeamsAndPlayers(usernameId));
 			}

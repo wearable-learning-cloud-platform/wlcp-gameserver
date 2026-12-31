@@ -18,10 +18,6 @@ import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerCo
 import org.springframework.web.socket.messaging.SessionConnectEvent;
 import org.springframework.web.socket.messaging.SessionDisconnectEvent;
 import org.wlcp.wlcpgameserver.controller.GameInstanceController;
-import org.wlcp.wlcpgameserver.datamodel.enums.ConnectionStatus;
-import org.wlcp.wlcpgameserver.datamodel.master.GameInstancePlayer;
-import org.wlcp.wlcpgameserver.model.Player;
-import org.wlcp.wlcpgameserver.repository.GameInstanceRepository;
 import org.wlcp.wlcpgameserver.service.impl.GameInstanceService;
 
 @Configuration
@@ -32,9 +28,6 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 	
 	@Autowired
 	private ApplicationContext context;
-	
-	@Autowired
-	private GameInstanceRepository gameInstanceRepository;
 	
 	public void registerStompEndpoints(StompEndpointRegistry registry) {
 		registry.addEndpoint("/wlcpGameServer-ws/{gameInstanceId}").setAllowedOrigins("*");
@@ -67,15 +60,8 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 		boolean playerFound = false;
 		GameInstanceController gameInstanceController = context.getBean(GameInstanceController.class);
 		for(GameInstanceService gameInstanceService : gameInstanceController.gameInstances) {
-			Player player = gameInstanceService.searchPlayers(event.getSessionId());
-			if(player != null) {
-				for(GameInstancePlayer p : gameInstanceService.getGameInstance().getPlayers()) {
-					if(p.getUsernameId().equals(player.usernameClientData.username.usernameId)) {
-						playerFound = true;
-						p.setWebSocketConnectionStatus(ConnectionStatus.DISCONNECTED);
-						gameInstanceRepository.save(gameInstanceService.getGameInstance());
-					}
-				}
+			if(gameInstanceService.sessionDisconnected(event.getSessionId())) {
+				playerFound = true;
 			}
 		}
 		if(!playerFound) {

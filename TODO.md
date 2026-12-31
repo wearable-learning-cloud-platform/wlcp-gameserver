@@ -2,9 +2,10 @@
 
 Review of the game instance controllers (V1 and V2), `GameInstanceService` and `PlayerVMService`.
 Written 2026-12-30 against commit `81922b0` on `wlcp-ui-nextgen`; line numbers are from then.
-No code was changed.
 
-**The threading is not safe as it stands.** Items 1-9 can hang, crash or corrupt a running game.
+**The show stoppers, items 1-9, are fixed**, and with them items 11, 13, 17 and 19. Each has a **Fixed**
+note; the rest of its text describes the code before. Tests are in `TestShowStoppers`, named by item, and
+`TestVariableCondition`. The other items are still open.
 
 - **Reproduced** means a test on a copy of this repo showed it, with the other services, and usually
   the phone connection, mocked. The tests aren't in this repo.
@@ -21,6 +22,10 @@ Paths are under `src/main/java/org/wlcp/wlcpgameserver/`. Short names used below
 
 ## How the threads fit together
 
+This is how it was. Now only a player's own thread uses its engine, apart from the master VM's, which has
+a mutex. Other threads leave messages for it (`unblock`, `reconnect`, `shutdown`), time-outs have no
+thread, and each `GameInstanceService` has a lock for its players and for saving.
+
 | Thread | What it touches |
 |---|---|
 | HTTP request threads | Start, stop and list instances; `shutdown()` runs script code in every player's engine |
@@ -30,17 +35,17 @@ Paths are under `src/main/java/org/wlcp/wlcpgameserver/`. Short names used below
 | One thread per time-out | Sets `timerElapsed` |
 | One new thread per metrics call | Runs script code in the player's engine |
 
-Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, and item 2 is a bug in it.
+Almost nothing coordinated them. The only lock was `masterGlobalVariableMutex`, and item 2 was a bug in it.
 
 ## Suggested order
 
-1. Small, separate fixes: 1, 2, 3, 6 and 8.
-2. Input handling in `PlayerVMService`, as one change: 4, 5, 10 and 11.
-3. Joining, leaving and stopping in `GameInstanceService`, as one change: 7, 9, 12 and 13.
+1. Small, separate fixes: 15, 16, 22 and the rest of 12.
+2. Abandoned games: 14. The fixes it was waiting for, 7 and 9, are done.
+3. With a client change: 10.
 
 ## Show stoppers
 
-- [ ] **1. A failed start hangs the request forever**
+- [x] **1. A failed start hangs the request forever**
   - Problem: `setup()` (`GameInstanceService:150-162`) only calls `done.countDown()` if everything
     works. If it throws, the caller waits forever in `done.await()` (`ControllerV1:82`, `:121`, `:128`;
     `ControllerV2:217`). Each attempt uses up a request thread, and the broken instance stays listed.
@@ -52,8 +57,11 @@ Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, a
   - Reproduced: with metrics or the transpiler failing, the request was still blocked after 5 seconds.
   - Fix: count down in a `finally`, record the failure, remove the instance and its database row, and
     return an error. Wait with a time limit. Don't let a metrics failure stop a game.
+  - **Fixed**: `startAndWait` either returns a game that can be played or throws, and then removes the database
+    row. The controllers answer 500. It gives up after 150 seconds, because the transpiler and metrics can
+    each take 60. Without metrics the game is played but not logged.
 
-- [ ] **2. One bad expression locks variables for every player**
+- [x] **2. One bad expression locks variables for every player**
   - Problem: `getGlobalVariableMaster` and `setGlobalVariableMaster` (`PlayerVMService:483-499`) don't
     release the mutex if the script throws. Every later variable call in that game waits forever, and
     `shutdown()` can't end those threads.
@@ -62,8 +70,10 @@ Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, a
   - Reproduced: one player's bad expression left a second player stuck, still alive after shutdown.
   - Fix: release in a `finally`, and wait for the master VM before `done.countDown()`.
   - Also item 4 in the wlcp-transpiler TODO.
+  - **Fixed**: the mutex is released in a `finally`, and a start waits for the master VM. A game whose script
+    doesn't load is now refused at the start.
 
-- [ ] **3. Starting any game briefly breaks all the others**
+- [x] **3. Starting any game briefly breaks all the others**
   - Problem: an instance is added to `gameInstances` before its `gameInstance` is set
     (`ControllerV1:80-81`, `:119-120`, `:126-127`; `ControllerV2:215-216`). Until the database save
     finishes, code that loops over the list calls `getGameInstance().getGameInstanceId()` on `null`.
@@ -71,8 +81,9 @@ Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, a
   - Reproduced: during 20 starts, 6,824 of 47,807 constant lookups threw `NullPointerException`.
   - Fix: add the instance only after `done.await()` succeeds. A `ConcurrentHashMap` keyed by instance
     id would also replace all the loops.
+  - **Fixed**: the controllers add an instance only after `startAndWait`.
 
-- [ ] **4. Two inputs close together can kill a player's game**
+- [x] **4. Two inputs close together can kill a player's game**
   - Problem: `unblock()` (`PlayerVMService:161-168`) and the input methods share plain fields.
     - `block = false` is set before `blockMessage`, so the VM can wake up and read `null` or the
       previous answer.
@@ -85,8 +96,11 @@ Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, a
     with one. It will be much rarer in normal play, but a double tap is enough to risk it.
   - Fix: replace the flags with one `BlockingQueue` of events (input, reconnect, time-out, shutdown)
     that only the VM thread reads. Catch and log everything in `run()`, and tell the player.
+  - **Fixed**: answers go through one lock, and are kept only if the VM is waiting for that kind and has none
+    yet. If a script fails it is logged and the player is sent `gameEnded`. The client has no separate
+    message for an error.
 
-- [ ] **5. A reconnect can run the game on a WebSocket thread**
+- [x] **5. A reconnect can run the game on a WebSocket thread**
   - Problem: when `block` is false, `reconnect()` (`PlayerVMService:170-184`) calls the script's `start`
     on the calling thread. `block` is also false for up to about 17 ms after each input, and after a
     crash (item 4).
@@ -99,20 +113,27 @@ Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, a
   - Reproduced: a reconnect right after a button press was still blocked after 4 seconds, and the next
     state was sent twice.
   - Fix: only ever signal the VM thread. If it has ended, start a new one.
+  - **Fixed**: `reconnect` only signals the VM's thread, or starts a new one if it has ended. The player then sees
+    the last state again.
 
-- [ ] **6. An old time-out moves a player out of a later state**
+- [x] **6. An old time-out moves a player out of a later state**
   - Problem: `Timer()` (`PlayerVMService:466-481`) is never cancelled. If the player answers first, it
     still sets `timerElapsed` later, and whichever state is then waiting jumps to the old target.
     Reconnecting also starts a second timer for the same state.
   - Reproduced: a player answered A, moved to B, and was sent to A's time-out state 3 seconds later.
   - Fix: cancel the timer and clear `timerElapsed` whenever the state is left.
   - Also item 12 in the wlcp-transpiler TODO, which lists it as not tested.
+  - **Fixed**: the time-out belongs to the wait and is cleared when the state is left. Reconnecting still starts
+    it again from the beginning.
 
-- [ ] **7. Stopping a game can fail, and often doesn't tell the players**
+- [x] **7. Stopping a game can fail, and often doesn't tell the players**
   - Problem: `shutdown()` (`GameInstanceService:341-353`) signals the VMs and deletes the database row
     without waiting for them. Each VM then saves the same row in `endOfGame()`
     (`PlayerVMService:112-121`), before it sends `gameEnded`.
   - Reproduced, 12 stops each:
+  - **Fixed**: `shutdown` signals the VMs, waits up to 5 seconds for them to send `gameEnded`, then deletes the
+    row. VMs no longer save while the game is stopping. A stop that failed can be tried again in V1 and V2.
+    A script stuck in a loop that never calls the server can't be stopped; this is logged.
 
     | Players | Stops that threw | `gameEnded` sent |
     |---|---|---|
@@ -127,7 +148,7 @@ Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, a
   - Fix: set `shutdown` first and don't touch the engine from outside. Send `gameEnded` before saving.
     Wait for the VM threads, with a limit, then delete the row. Clean up even if one step fails.
 
-- [ ] **8. Script engines are used by several threads at once**
+- [x] **8. Script engines are used by several threads at once**
   - Problem: Nashorn engines aren't thread-safe. `MetricsServiceImpl:57` reads and evaluates script in
     a player's engine from another thread, on every state and transition, while the VM is using it.
     `PlayerVMService.shutdown()` does the same from request threads.
@@ -135,8 +156,9 @@ Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, a
     the wrong state.
   - From reading: the cross-thread use is certain, but no corruption was observed.
   - Fix: read the state on the VM thread and pass plain values to metrics.
+  - **Fixed**: the VM reads the state on its own thread and passes plain values to metrics.
 
-- [ ] **9. Two players can take the same place**
+- [x] **9. Two players can take the same place**
   - Problem: `userConnect` (`GameInstanceService:182-255`) checks that a place is free and adds the
     player later, with no lock. The WebSocket pool can run two connects at once.
   - Effect: both are told `SUCCESS`, and one input drives both games. One user connecting twice
@@ -145,6 +167,7 @@ Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, a
     15 of 20 double connects by one user.
   - Fix: use one lock per game instance for connect, disconnect and shutdown. Keep the username
     lookup, a network call, outside the lock.
+  - **Fixed**: connecting, disconnecting, saving and closing use one lock per game instance.
 
 ## High
 
@@ -155,11 +178,12 @@ Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, a
   - Fix: put an id on each prompt, have the client return it, and ignore any other. Needs a
     client change.
 
-- [ ] **11. Reconnecting after the game ended can show nothing**
+- [x] **11. Reconnecting after the game ended can show nothing**
   - Problem: if the last move was a time-out, `block` is still true when the VM thread ends.
     `reconnect()` then sets a flag that nothing reads.
   - Reproduced: the server answered `RECONNECT` and then sent nothing.
   - Fix: covered by the fix for item 5.
+  - **Fixed**: by item 5.
 
 - [ ] **12. The saved player list is shared without a lock**
   - Problem: `gameInstance.getPlayers()` is an ordinary list that request, WebSocket and VM threads all
@@ -170,13 +194,14 @@ Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, a
   - Reproduced: 2 of the 40 races in item 9 threw it.
   - Also: `userDisconnect` never removes the player from this list. Someone who left and looks
     for a place gets every free place marked `USERNAME_EXISTS` (`ControllerV1:158-165`).
-  - Fix: use the lock from item 9, and remove players who leave.
+  - Partly fixed: the lock from item 9 covers the list and saving. Still to do: remove players who leave.
 
-- [ ] **13. A player who joins during a stop is left running**
+- [x] **13. A player who joins during a stop is left running**
   - Problem: `shutdown()` only stops players already in the list. One added just after gets a VM thread
     that nothing will stop.
   - From reading.
   - Fix: under the lock from item 9, mark the instance as closed and refuse new players.
+  - **Fixed**: a stopping game answers `FAIL`.
 
 - [ ] **14. Abandoned games never stop**
   - Problem: the shutdown timer is commented out (`GameInstanceService:160`). A game nobody stops keeps
@@ -205,11 +230,12 @@ Almost nothing coordinates them. The only lock is `masterGlobalVariableMutex`, a
     on the STOMP endpoint registry. Do item 5 first: with receive order on, a blocked call
     also blocks that player's later messages.
 
-- [ ] **17. Waiting on a variable loops without a pause**
+- [x] **17. Waiting on a variable loops without a pause**
   - Problem: when no variable condition matches, the script runs the state again at once, resending its
     screen and starting more metrics threads.
   - Reproduced: 229 messages to one phone in a second.
   - Fix: see item 3 in the wlcp-transpiler TODO. It needs a new blocking method here.
+  - **Fixed**: by `VariableCondition` in `PlayerVMService`, which wlcp-transpiler now uses.
 
 ## Medium
 
@@ -218,10 +244,11 @@ From reading.
 - [ ] **18. Starting two debug games at once leaves an extra one.** Both controllers check for an
   existing debug game and then start one, with no lock. Later lookups only use the first row found,
   so the other game is never replaced. Use one lock per user.
-- [ ] **19. A failed V1 debug start is returned as a success next time.** The failed instance stays
-  listed, so with `restart` false, `ControllerV1:100-107` returns its id. Fixed by item 1.
+- [x] **19. A failed V1 debug start is returned as a success next time.** The failed instance stays
+  listed, so with `restart` false, `ControllerV1:100-107` returns its id. **Fixed** by item 1.
 - [ ] **20. Stopping during a delay waits for the delay.** `Delay()` (`PlayerVMService:461`) sleeps for
-  the whole time and ignores shutdown and reconnect. Use the queue from item 4 with a time-out.
+  the whole time and ignores shutdown and reconnect. Partly fixed: stopping now ends a delay. A
+  reconnect still waits for the state after it.
 - [ ] **21. A slow wlcp-api can hold up all players.** `userConnect` calls it on the shared WebSocket
   threads, for up to 60 seconds each.
 - [ ] **22. Some metrics use the wrong id.** Inputs (`GameInstanceService:380`, `:395`, `:410`, `:425`,

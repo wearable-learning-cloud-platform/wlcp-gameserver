@@ -121,7 +121,7 @@ public class GameInstanceControllerV2 {
     public ResponseEntity<List<GameInstance>> getGameInstances(@RequestParam("usernameId") String usernameId) {
         // The database can still have instances from before a server restart, and doesn't know which editor a game is from
         Set<Integer> runningEditorInstanceIds = gameInstanceController.gameInstances.stream()
-            .filter(instance -> instance.isEditorGame() && instance.done.getCount() == 0)
+            .filter(GameInstanceService::isEditorGame)
             .map(instance -> instance.getGameInstance().getGameInstanceId())
             .collect(Collectors.toSet());
         return ResponseEntity.ok(gameInstanceRepository.findByUsernameIdAndDebugInstance(usernameId, false).stream()
@@ -146,7 +146,12 @@ public class GameInstanceControllerV2 {
             // For example 404 when the game doesn't exist or isn't the caller's
             return ResponseEntity.status(e.status()).build();
         }
-        return ResponseEntity.ok(startInstance(editorGameDto, transpiledGame, usernameDto, false));
+        try {
+            return ResponseEntity.ok(startInstance(editorGameDto, transpiledGame, usernameDto, false));
+        } catch (IllegalStateException e) {
+            // The service has logged why
+            return ResponseEntity.internalServerError().build();
+        }
     }
 
     /**
@@ -187,20 +192,25 @@ public class GameInstanceControllerV2 {
             gameInstanceController.gameInstances.remove(runningInstance);
         }
 
-        return ResponseEntity.ok(startInstance(editorGameDto, transpiledGame, usernameDto, true).getGameInstanceId());
+        try {
+            return ResponseEntity.ok(startInstance(editorGameDto, transpiledGame, usernameDto, true).getGameInstanceId());
+        } catch (IllegalStateException e) {
+            // The service has logged why
+            return ResponseEntity.internalServerError().body(-1);
+        }
     }
 
     /** Stops a running instance, debug or not, of a game from the new editor. */
     @PostMapping("/stopGameInstance")
     public ResponseEntity<GameInstance> stopGameInstance(@RequestBody StopGameInstanceDto stopGameInstanceDto) {
         for(GameInstanceService instance : gameInstanceController.gameInstances) {
-            if(instance.isEditorGame() && instance.done.getCount() == 0
-                && instance.getGameInstance().getGameInstanceId().equals(stopGameInstanceDto.gameInstanceId)) {
+            if(instance.isEditorGame() && instance.getGameInstance().getGameInstanceId().equals(stopGameInstanceDto.gameInstanceId)) {
                 // An instance that its shutdown timer stopped is still in the list, but not in the database
                 boolean running = gameInstanceRepository.existsById(stopGameInstanceDto.gameInstanceId);
-                // Only the request that removes the instance shuts it down
-                if(gameInstanceController.gameInstances.remove(instance) && running) {
-                    instance.shutdown();
+                // Removed only after it has stopped, so that a stop that failed can be tried again
+                boolean stopped = running && instance.shutdown();
+                gameInstanceController.gameInstances.remove(instance);
+                if(stopped) {
                     return ResponseEntity.ok(instance.getGameInstance());
                 }
                 break;
@@ -212,9 +222,8 @@ public class GameInstanceControllerV2 {
     private GameInstance startInstance(EditorGameDto editorGameDto, String transpiledGame, UsernameDto usernameDto, boolean debugInstance) throws InterruptedException {
         GameInstanceService service = context.getBean(GameInstanceService.class);
         service.setupVariables(editorGameDto, transpiledGame, usernameDto, debugInstance);
-        service.start();
+        service.startAndWait();
         gameInstanceController.gameInstances.add(service);
-        service.done.await();
         return service.getGameInstance();
     }
 

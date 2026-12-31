@@ -2,8 +2,6 @@ package org.wlcp.wlcpgameserver.service;
 
 import java.util.concurrent.CompletableFuture;
 
-import javax.script.ScriptEngine;
-
 import org.wlcp.wlcpgameserver.datamodel.master.GameInstance;
 import org.wlcp.wlcpgameserver.dto.messages.IMessage;
 import org.wlcp.wlcpgameserver.feignclient.dto.LogEventGamePlayerCommunicationDto.DataDirection;
@@ -19,7 +17,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 public interface MetricsService {
 	
-	void logServerEvent(Integer logEventGameInstanceId, Player player, Type type, Event event, ScriptEngine scriptEngine);
+	void logServerEvent(Integer logEventGameInstanceId, Player player, Type type, Event event, int state, int oldState, boolean running, String stateName);
 	void logServerMessage(Integer logEventGameInstanceId, LogEventGamePlayerServerType logEventGamePlayerServerType, String message);
 	void logServerCommunication(Integer logEventGameInstanceId, int team, int player, DataDirection dataDirection, Output output, Input input, String message);
 	StartLoggingGameInstanceDto startLoggingGameInstance(String gameId, String usernameId, boolean debugInstance);

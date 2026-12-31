@@ -1,7 +1,5 @@
 package org.wlcp.wlcpgameserver.service.impl;
 
-import javax.script.ScriptEngine;
-
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
@@ -22,8 +20,6 @@ import org.wlcp.wlcpgameserver.feignclient.dto.StopLoggingGameInstanceDto;
 import org.wlcp.wlcpgameserver.model.Player;
 import org.wlcp.wlcpgameserver.service.MetricsService;
 
-import org.openjdk.nashorn.api.scripting.JSObject;
-
 @Service
 public class MetricsServiceImpl implements MetricsService {
 	
@@ -34,8 +30,8 @@ public class MetricsServiceImpl implements MetricsService {
 	
 	@Override
 	@Async
-	public void logServerEvent(Integer logEventGameInstanceId, Player player, Type type, Event event, ScriptEngine scriptEngine) {
-		logEvent(logEventGameInstanceId, player, type, event, scriptEngine);
+	public void logServerEvent(Integer logEventGameInstanceId, Player player, Type type, Event event, int state, int oldState, boolean running, String stateName) {
+		logEvent(logEventGameInstanceId, player, type, event, state, oldState, running, stateName);
 	}
 
 	@Override
@@ -50,17 +46,19 @@ public class MetricsServiceImpl implements MetricsService {
 		logCommunication(logEventGameInstanceId, team, player, dataDirection, output, input, message);
 	}
 	
-	private void logEvent(Integer logEventGameInstanceId, Player player, Type type, Event event, ScriptEngine scriptEngine) {
-		if(!isEnabled()) { return; }
+	private void logEvent(Integer logEventGameInstanceId, Player player, Type type, Event event, int state, int oldState, boolean running, String stateName) {
+		//There is no id if metrics was down when the game started
+		if(!isEnabled() || logEventGameInstanceId == null) { return; }
 		try {
-			metricsFeignClient.logEventGamePlayer(new LogEventGamePlayerServerEventDto(LogEventGamePlayerType.SERVER_EVENT, logEventGameInstanceId, player.teamPlayer.team, player.teamPlayer.player, type, event, (int) ((JSObject)scriptEngine.get("FSMGame")).getMember("state"), (int) ((JSObject)scriptEngine.get("FSMGame")).getMember("oldState") - 1, (boolean) ((JSObject)scriptEngine.get("FSMGame")).getMember("running"), (String) scriptEngine.eval(String.format("Object.keys(states)[%d]", (int) ((JSObject)scriptEngine.get("FSMGame")).getMember("state")))));
+			metricsFeignClient.logEventGamePlayer(new LogEventGamePlayerServerEventDto(LogEventGamePlayerType.SERVER_EVENT, logEventGameInstanceId, player.teamPlayer.team, player.teamPlayer.player, type, event, state, oldState - 1, running, stateName));
 		} catch (Exception e) {
 			
 		}
 	}
 	
 	private void logMessage(Integer logEventGameInstanceId, LogEventGamePlayerServerType logEventGamePlayerServerType, String message) {
-		if(!isEnabled()) { return; }
+		//There is no id if metrics was down when the game started
+		if(!isEnabled() || logEventGameInstanceId == null) { return; }
 		try {
 			metricsFeignClient.logEventGamePlayer(new LogEventGamePlayerServerMessageDto(LogEventGamePlayerType.SERVER_MESSAGE, logEventGameInstanceId, 0, 0, logEventGamePlayerServerType, message));
 
@@ -70,7 +68,8 @@ public class MetricsServiceImpl implements MetricsService {
 	}
 	
 	private void logCommunication(Integer logEventGameInstanceId, int team, int player, DataDirection dataDirection, Output output, Input input, String message) {
-		if(!isEnabled()) { return; }
+		//There is no id if metrics was down when the game started
+		if(!isEnabled() || logEventGameInstanceId == null) { return; }
 		try {
 			metricsFeignClient.logEventGamePlayer(new LogEventGamePlayerCommunicationDto(LogEventGamePlayerType.COMMUNICATION, logEventGameInstanceId, team, player, dataDirection, output, input, message));
 		} catch (Exception e) {
@@ -91,7 +90,8 @@ public class MetricsServiceImpl implements MetricsService {
 	
 	@Override
 	public void stopLoggingGameInstance(Integer logEventGameInstanceId) {
-		if(!isEnabled()) { return; }
+		//There is no id if metrics was down when the game started
+		if(!isEnabled() || logEventGameInstanceId == null) { return; }
 		try {
 			metricsFeignClient.stopLoggingGameInstance(new StopLoggingGameInstanceDto(logEventGameInstanceId));
 		} catch (Exception e) {
