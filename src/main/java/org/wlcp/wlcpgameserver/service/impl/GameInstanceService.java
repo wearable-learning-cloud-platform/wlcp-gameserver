@@ -6,8 +6,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Timer;
-import java.util.TimerTask;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -36,7 +34,6 @@ import org.wlcp.wlcpgameserver.dto.messages.ConnectRequestMessage;
 import org.wlcp.wlcpgameserver.dto.messages.ConnectResponseMessage;
 import org.wlcp.wlcpgameserver.dto.messages.ConnectResponseMessage.Code;
 import org.wlcp.wlcpgameserver.dto.messages.EmptyMessage;
-import org.wlcp.wlcpgameserver.dto.messages.IMessage;
 import org.wlcp.wlcpgameserver.dto.messages.KeyboardInputMessage;
 import org.wlcp.wlcpgameserver.dto.messages.PhotoCheckMessage;
 import org.wlcp.wlcpgameserver.dto.messages.PlayerAvaliableMessage;
@@ -93,10 +90,7 @@ public class GameInstanceService extends Thread {
 	
 	private String transpiledGame;
 	
-	private CopyOnWriteArrayList<IMessage> messages = new CopyOnWriteArrayList<IMessage>();
 	private CopyOnWriteArrayList<Player> players = new CopyOnWriteArrayList<Player>();
-	
-	private volatile boolean running = true;
 	
 	private PlayerVMService masterPlayerVMService;
 	
@@ -119,9 +113,8 @@ public class GameInstanceService extends Thread {
 	private final Object stopLock = new Object();
 	private boolean stopped = false;
 	
-	private Timer shutdownTimer = null;
-	private long shutdownDelay = 300000; //5 minutes * 60 seconds * 1000 miliseconds
-	private TimerTask shutdownTimerTask = null;
+	/** When someone last played, connected, left or looked at the game, as System.nanoTime. */
+	private volatile long lastUsed = System.nanoTime();
 	
 	public void setupVariables(GameDto game, UsernameDto username, boolean debugInstance, boolean archivedGame) {
 		this.game = game;
@@ -177,6 +170,7 @@ public class GameInstanceService extends Thread {
 			setup();
 			synchronized(lock) {
 				if(closed) { throw new IllegalStateException("The start took too long and was given up"); }
+				used();
 				done.countDown();
 			}
 		} catch (Throwable t) {
@@ -184,32 +178,16 @@ public class GameInstanceService extends Thread {
 			discardFailedStart();
 			startFailure = t;
 			done.countDown();
-			return;
-		}
-		while(running) {
-			for(IMessage message : messages) {
-				handleMessage(message);
-			}
-			try {
-				Thread.sleep(17);
-			} catch (InterruptedException e) {
-				e.printStackTrace();
-			}
 		}
 	}
 	
 	private void discardFailedStart() {
-		running = false;
 		try {
 			if(gameInstance != null && gameInstance.getGameInstanceId() != null) { gameInstanceRepository.delete(gameInstance); }
 		} catch (RuntimeException e) {
 			logger.error("Game Instance: " + gameInstance.getGameInstanceId() + " didn't start, but is still in the database", e);
 		}
 		if(startLoggingGameInstanceDto != null) { metricsService.stopLoggingGameInstance(startLoggingGameInstanceDto.id); }
-	}
-	
-	private void handleMessage(IMessage message) {
-
 	}
 	
 	private void setup() throws InterruptedException {
@@ -228,25 +206,31 @@ public class GameInstanceService extends Thread {
 		metricsService.logServerMessage(startLoggingGameInstanceDto.id, LogEventGamePlayerServerType.GAME_INSTANCE_STARTED, "Game Instance: " + gameInstance.getGameInstanceId() + " started! Playing the game: " + game.gameId);
 		masterPlayerVMService = this.StartMasterVM();
 		masterPlayerVMService.awaitMaster(masterLimitMilliseconds);
-		//setupShutdownTimer();
 	}
 	
-	private void setupShutdownTimer() {
-		shutdownTimer = new Timer("ShutdownTimer-" + gameInstance.getGameId() + "-" + gameInstance.getGameInstanceId());
-		shutdownTimerTask = new TimerTask() {
-	        public void run() {
-	        	for(GameInstancePlayer player : gameInstance.getPlayers()) {
-	    			if(player.getWebSocketConnectionStatus().equals(ConnectionStatus.CONNECTED)) {
-	    				logger.info("Shutdown Timer has elapsed. Players are still connected. Game instance will continue to run.");
-	    				return;
-	    			}
-	    		}
-	        	logger.info("Shutdown Timer has elapsed. No players are connected. Game instance will shutdown.");
-	        	shutdownTimer.cancel();
-	    		shutdown();
-	        }
-	    };
-		shutdownTimer.schedule(shutdownTimerTask, shutdownDelay, shutdownDelay);
+	/** Keeps the game from being stopped as abandoned for another while. */
+	public void used() {
+		lastUsed = System.nanoTime();
+	}
+	
+	/**
+	 * Stops the game if no player has been connected and nobody has used it for this long. Returns
+	 * whether it is stopped and can be forgotten. Throws like shutdown, and can then be called again.
+	 */
+	public boolean stopIfAbandoned(long nanoseconds) {
+		synchronized(lock) {
+			//If it is closed already, a stop is running or has failed, so finish that
+			if(!closed) {
+				if(players.stream().anyMatch(player -> player.connected) || System.nanoTime() - lastUsed < nanoseconds) {
+					return false;
+				}
+				logger.info("Game Instance: " + gameInstance.getGameInstanceId() + " is abandoned and will be stopped");
+				//With the lock, so nobody can connect in between
+				closed = true;
+			}
+		}
+		shutdown();
+		return true;
 	}
 	
 	public ConnectResponseMessage userConnect(ConnectRequestMessage connect) {
@@ -261,6 +245,7 @@ public class GameInstanceService extends Thread {
 		}
 		
 		synchronized(lock) {
+			used();
 			return userConnect(connect, usernameDto);
 		}
 	}
@@ -285,6 +270,7 @@ public class GameInstanceService extends Thread {
 							gameInstancePlayer.setGameInstanceConnectionStatus(ConnectionStatus.CONNECTED);
 							gameInstanceRepository.save(gameInstance);
 							player.usernameClientData.sessionId = gameInstancePlayer.getSessionId();
+							player.connected = true;
 							logger.info("WebSocket Reconnection Made Session Id: " + gameInstancePlayer.getSessionId());
 							break;
 						}
@@ -350,6 +336,7 @@ public class GameInstanceService extends Thread {
 		synchronized(lock) {
 			//When the game is stopping, everyone is already leaving
 			if(closed) { return; }
+			used();
 			for(Player player : players) {
 				if(player.teamPlayer.team == team && player.teamPlayer.player == playerNum) {
 					//Log the event
@@ -381,6 +368,8 @@ public class GameInstanceService extends Thread {
 		synchronized(lock) {
 			Player player = searchPlayers(sessionId);
 			if(player == null) { return false; }
+			player.connected = false;
+			used();
 			if(closed) { return true; }
 			for(GameInstancePlayer gameInstancePlayer : gameInstance.getPlayers()) {
 				if(gameInstancePlayer.getUsernameId().equals(player.usernameClientData.username.usernameId)) {
@@ -490,7 +479,6 @@ public class GameInstanceService extends Thread {
 				gameInstance.setGameEnded(true);
 				gameInstanceRepository.delete(gameInstance);
 			}
-			running = false;
 			stopped = true;
 		}
 		logger.info("Game Instance: " + gameInstance.getGameInstanceId() + " stopped! No longer playing the game: " + game.gameId);
@@ -532,6 +520,7 @@ public class GameInstanceService extends Thread {
 			if(gameInstance.getGameInstance().getGameInstanceId().equals(gameInstanceId)) {
 				for(Player p : gameInstance.players) {
 					if(p.teamPlayer.team == team && p.teamPlayer.player == player) {
+						gameInstance.used();
 						p.playerVM.unblock(msg);
 					}
 				}
@@ -547,6 +536,7 @@ public class GameInstanceService extends Thread {
 			if(gameInstance.getGameInstance().getGameInstanceId().equals(gameInstanceId)) {
 				for(Player p : gameInstance.players) {
 					if(p.teamPlayer.team == team && p.teamPlayer.player == player) {
+						gameInstance.used();
 						p.playerVM.unblock(msg);
 					}
 				}
@@ -562,6 +552,7 @@ public class GameInstanceService extends Thread {
 			if(gameInstance.getGameInstance().getGameInstanceId().equals(gameInstanceId)) {
 				for(Player p : gameInstance.players) {
 					if(p.teamPlayer.team == team && p.teamPlayer.player == player) {
+						gameInstance.used();
 						p.playerVM.unblock(msg);
 					}
 				}
@@ -577,6 +568,7 @@ public class GameInstanceService extends Thread {
 			if(gameInstance.getGameInstance().getGameInstanceId().equals(gameInstanceId)) {
 				for(Player p : gameInstance.players) {
 					if(p.teamPlayer.team == team && p.teamPlayer.player == player) {
+						gameInstance.used();
 						p.playerVM.unblock(msg);
 					}
 				}
@@ -592,6 +584,7 @@ public class GameInstanceService extends Thread {
 			if(gameInstance.getGameInstance().getGameInstanceId().equals(gameInstanceId)) {
 				for(Player p : gameInstance.players) {
 					if(p.teamPlayer.team == team && p.teamPlayer.player == player) {
+						gameInstance.used();
 						p.playerVM.unblock(msg);
 					}
 				}
@@ -611,10 +604,6 @@ public class GameInstanceService extends Thread {
 		return null;
 	}
 	
-	public void addMessage(IMessage message) {
-		this.messages.add(message);
-	}
-
 	public GameDto getGame() {
 		return game;
 	}

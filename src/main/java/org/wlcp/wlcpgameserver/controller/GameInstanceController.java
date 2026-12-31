@@ -104,6 +104,7 @@ public class GameInstanceController {
 				if((foundGameInstances = gameInstanceRepository.findByUsernameIdAndDebugInstance(usernameDto.usernameId, true)).size() > 0) {
 					for(GameInstanceService instance : gameInstances) {
 						if(instance.getGameInstance().getGameInstanceId().equals(foundGameInstances.get(0).getGameInstanceId())) {
+							instance.used();
 							return ResponseEntity.status(HttpStatus.OK).body(instance.getGameInstance().getGameInstanceId());
 						}
 					}
@@ -155,6 +156,8 @@ public class GameInstanceController {
 		usernameDto.usernameId = usernameId;
 		for(GameInstanceService gameInstance : gameInstances) {
 			if(gameInstance.getGameInstance().getGameInstanceId().equals(gameInstanceId)) {
+				//Someone is about to join
+				gameInstance.used();
 				if(gameInstance.hasJoined(usernameDto.usernameId)) {
 					List<PlayerAvaliableMessage> msgs = gameInstance.getTeamsAndPlayers(usernameId);
 					for(PlayerAvaliableMessage msg : msgs) {

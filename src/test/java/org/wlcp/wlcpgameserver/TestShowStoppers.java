@@ -67,10 +67,11 @@ import org.wlcp.wlcpgameserver.feignclient.dto.LogEventGamePlayerDto;
 import org.wlcp.wlcpgameserver.feignclient.dto.LogEventGamePlayerServerEventDto;
 import org.wlcp.wlcpgameserver.feignclient.dto.StartLoggingGameInstanceDto;
 import org.wlcp.wlcpgameserver.repository.GameInstanceRepository;
+import org.wlcp.wlcpgameserver.service.impl.AbandonedGameService;
 import org.wlcp.wlcpgameserver.service.impl.GameInstanceService;
 
 /**
- * The show stoppers in TODO.md, by their numbers there. Uses the real services and an in-memory
+ * The show stoppers and abandoned games in TODO.md, by their numbers there. Uses the real services and an in-memory
  * database. The other servers and the phones are pretend.
  */
 @SpringBootTest(properties = { "eureka.client.enabled=false", "spring.datasource.url=jdbc:h2:mem:showstoppers" })
@@ -81,6 +82,7 @@ class TestShowStoppers {
 
 	@Autowired private GameInstanceController v1;
 	@Autowired private GameInstanceControllerV2 v2;
+	@Autowired private AbandonedGameService abandoned;
 	@Autowired private ApplicationContext context;
 	@MockitoSpyBean private GameInstanceRepository repository;
 	@MockitoBean private GameFeignClient games;
@@ -503,6 +505,96 @@ class TestShowStoppers {
 		Future<Code> first = threads.submit(() -> { barrier.await(); return one.call(); });
 		Future<Code> second = threads.submit(() -> { barrier.await(); return two.call(); });
 		return List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS)).stream().sorted().toList();
+	}
+
+	// 14
+
+	private static final long UNUSED = TimeUnit.MILLISECONDS.toNanos(400);
+
+	@Test
+	void item14_anAbandonedGameIsStoppedAndForgotten() throws Exception {
+		script(BUTTON.replace("NEXT", "1"));
+		GameInstanceService game = started();
+		GameInstanceService neverJoined = started();
+		connect(game, "ann", 0, 0);
+		connect(game, "bob", 0, 1);
+		assertTrue(game.sessionDisconnected("session-ann"));
+		Thread.sleep(500);
+		//Bob is still connected, but no one ever joined the other game
+		abandoned.stopAbandonedGames(UNUSED);
+		assertEquals(List.of(game), v1.gameInstances);
+		assertEquals(1, repository.count());
+
+		game.sessionDisconnected("session-bob");
+		//Only just left
+		abandoned.stopAbandonedGames(UNUSED);
+		assertEquals(List.of(game), v1.gameInstances);
+		Thread.sleep(500);
+		abandoned.stopAbandonedGames(UNUSED);
+		assertTrue(v1.gameInstances.isEmpty());
+		assertEquals(0, repository.count());
+		assertEquals(2, ended.size());
+		//The games' and players' threads are gone
+		waitUntil(() -> Thread.getAllStackTraces().keySet().stream().noneMatch(thread -> thread.getName().startsWith("WLCP-game-")));
+		assertFalse(neverJoined.isAlive());
+	}
+
+	@Test
+	void item14_comingBackOrUsingTheGameKeepsIt() throws Exception {
+		script(BUTTON.replace("NEXT", "1"));
+		GameInstanceService game = started();
+		connect(game, "ann", 0, 0);
+		game.sessionDisconnected("session-ann");
+		Thread.sleep(500);
+		//Back just before the check.
+		connect(game, "ann", 0, 0);
+		Thread.sleep(500);
+		abandoned.stopAbandonedGames(UNUSED);
+		assertEquals(List.of(game), v1.gameInstances);
+
+		game.sessionDisconnected("session-ann");
+		Thread.sleep(500);
+		press(game, game);
+		abandoned.stopAbandonedGames(UNUSED);
+		assertEquals(List.of(game), v1.gameInstances);
+		Thread.sleep(500);
+		v1.playersAvailable(game.getGameInstance().getGameInstanceId(), "bob");
+		abandoned.stopAbandonedGames(UNUSED);
+		assertEquals(List.of(game), v1.gameInstances);
+		assertEquals(List.of(), ended);
+	}
+
+	@Test
+	void item14_aFailureDoesNotStopOtherGamesAndIsTriedAgain() throws Exception {
+		script(BUTTON.replace("NEXT", "1"));
+		GameInstanceService first = started();
+		started();
+		doThrow(new RuntimeException("Database is down")).when(repository).delete(first.getGameInstance());
+		try {
+			abandoned.stopAbandonedGames(0);
+			assertEquals(List.of(first), v1.gameInstances);
+		} finally {
+			reset(repository);
+		}
+		//Even though it isn't old enough by this limit, as it is already closed
+		abandoned.stopAbandonedGames(TimeUnit.HOURS.toNanos(1));
+		assertTrue(v1.gameInstances.isEmpty());
+		assertEquals(0, repository.count());
+	}
+
+	@Test
+	void item14_aManualStopAtTheSameTimeIsHarmless() throws Exception {
+		script(BUTTON.replace("NEXT", "1"));
+		for(int i = 0; i < 10; i++) {
+			GameInstanceService game = started();
+			CyclicBarrier barrier = new CyclicBarrier(2);
+			Future<?> check = threads.submit(() -> { barrier.await(); abandoned.stopAbandonedGames(0); return null; });
+			Future<?> manual = threads.submit(() -> { barrier.await(); return v1.stopGameInstance(stop(game)); });
+			check.get(10, TimeUnit.SECONDS);
+			manual.get(10, TimeUnit.SECONDS);
+			assertTrue(v1.gameInstances.isEmpty());
+			assertEquals(0, repository.count());
+		}
 	}
 
 	// Last, as the old code has no startAndWait

@@ -3,7 +3,7 @@
 Review of the game instance controllers (V1 and V2), `GameInstanceService` and `PlayerVMService`.
 Written 2026-12-30 against commit `81922b0` on `wlcp-ui-nextgen`; line numbers are from then.
 
-**The show stoppers, items 1-9, are fixed**, and with them items 11, 13, 17 and 19. Each has a **Fixed**
+**The show stoppers, items 1-9, are fixed**, and with them items 11, 13, 14, 17 and 19. Each has a **Fixed**
 note; the rest of its text describes the code before. Tests are in `TestShowStoppers`, named by item, and
 `TestVariableCondition`. The other items are still open.
 
@@ -39,9 +39,8 @@ Almost nothing coordinated them. The only lock was `masterGlobalVariableMutex`, 
 
 ## Suggested order
 
-1. Small, separate fixes: 15, 16, 22 and the rest of 12.
-2. Abandoned games: 14. The fixes it was waiting for, 7 and 9, are done.
-3. With a client change: 10.
+1. Small, separate fixes: 15, 16 and 22. The rest of 12 needs a decision first.
+2. With a client change: 10.
 
 ## Show stoppers
 
@@ -194,7 +193,22 @@ Almost nothing coordinated them. The only lock was `masterGlobalVariableMutex`, 
   - Reproduced: 2 of the 40 races in item 9 threw it.
   - Also: `userDisconnect` never removes the player from this list. Someone who left and looks
     for a place gets every free place marked `USERNAME_EXISTS` (`ControllerV1:158-165`).
-  - Partly fixed: the lock from item 9 covers the list and saving. Still to do: remove players who leave.
+  - Partly fixed: the lock from item 9 covers the list and saving.
+  - Still open: players who leave stay in the saved list. If they rejoin they are saved twice, and only the
+    old entry is marked `GAME_ENDED`. Players don't notice.
+  - **Undecided: what should leaving mean?** Today the clients differ:
+    - wlcp-ui: Exit only closes the WebSocket. The player keeps their place and can reconnect, so this
+      problem never comes up. Its Disconnect button is commented out.
+    - wlcp-vd: the eject button sends `disconnectFromGameInstance`. The place is freed and the player's
+      game stops, so they start again if they rejoin.
+  - Options:
+    1. Keep eject as leaving for good. Remove the player's entry in `userDisconnect`, a few lines here.
+       Someone else can take the place, but an accidental eject loses the player's progress.
+    2. Make eject work like Exit in wlcp-ui. Change wlcp-vd to only close the WebSocket. Progress is
+       kept, but the place stays taken until the game stops.
+    3. Offer both in wlcp-vd: Exit keeps the place, and "Leave game" asks first and then frees it. This
+       needs the change in option 1 too.
+  - In every option, a player who only loses their connection must stay in the list so they can reconnect.
 
 - [x] **13. A player who joins during a stop is left running**
   - Problem: `shutdown()` only stops players already in the list. One added just after gets a VM thread
@@ -203,7 +217,7 @@ Almost nothing coordinated them. The only lock was `masterGlobalVariableMutex`, 
   - Fix: under the lock from item 9, mark the instance as closed and refuse new players.
   - **Fixed**: a stopping game answers `FAIL`.
 
-- [ ] **14. Abandoned games never stop**
+- [x] **14. Abandoned games never stop**
   - Problem: the shutdown timer is commented out (`GameInstanceService:160`). A game nobody stops keeps
     a thread for itself and one per unfinished player, each waking about 60 times a second, plus a
     script engine per player.
@@ -211,6 +225,10 @@ Almost nothing coordinated them. The only lock was `masterGlobalVariableMutex`, 
   - From reading.
   - Fix: restore it after items 7 and 9. It must also remove the instance from `gameInstances`, which
     the current version doesn't. The instance's own loop does nothing and can be deleted.
+  - **Fixed**: `AbandonedGameService` checks every minute, and stops and forgets a game once nobody has been
+    connected or used it for 30 minutes (`abandoned-game-minutes`; 0 never stops any). The old timer
+    only looked every 5 minutes, so a phone that was offline just then ended the game. The instance's
+    thread now ends after the start.
 
 - [ ] **15. Every metrics call starts a new thread**
   - Problem: `AsyncConfig` defines a pool of 4, but `@Async` doesn't use it. Spring finds several

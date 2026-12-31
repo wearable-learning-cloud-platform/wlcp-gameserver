@@ -176,6 +176,7 @@ public class GameInstanceControllerV2 {
         // A user has one debug instance at a time
         GameInstanceService runningInstance = findDebugInstance(usernameDto.usernameId);
         if(runningInstance != null && !Boolean.TRUE.equals(startDebugGameInstance.restart)) {
+            runningInstance.used();
             return ResponseEntity.ok(runningInstance.getGameInstance().getGameInstanceId());
         }
 
@@ -205,7 +206,7 @@ public class GameInstanceControllerV2 {
     public ResponseEntity<GameInstance> stopGameInstance(@RequestBody StopGameInstanceDto stopGameInstanceDto) {
         for(GameInstanceService instance : gameInstanceController.gameInstances) {
             if(instance.isEditorGame() && instance.getGameInstance().getGameInstanceId().equals(stopGameInstanceDto.gameInstanceId)) {
-                // An instance that its shutdown timer stopped is still in the list, but not in the database
+                // Another request, or AbandonedGameService, may have just stopped it
                 boolean running = gameInstanceRepository.existsById(stopGameInstanceDto.gameInstanceId);
                 // Removed only after it has stopped, so that a stop that failed can be tried again
                 boolean stopped = running && instance.shutdown();
